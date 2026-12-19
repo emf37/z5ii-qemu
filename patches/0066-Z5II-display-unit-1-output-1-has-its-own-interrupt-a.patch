@@ -1,0 +1,139 @@
+From df30714775442f2f77b742ef16391c369993e8d7 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150561+emf37@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:08:12 +0800
+Subject: [PATCH 66/68] Z5II: display unit 1 output 1 has its own interrupt and
+ command word
+
+Unit 1 drives two outputs. Output 0 uses DISP_1 (INTID 100, pending0,
+command word +0x1200); output 1 uses DISP_1B (INTID 101, pending1,
+command word +0x1280). The firmware selects 0x65 when its output-1
+state bit (+0x15cc) is set and its ISR reads +0x1294. Model the second
+line separately: add irq1 to Z63DispWin, wire it to Z63_SPI_DISP_1B
+for unit 1, raise it from pending1/mask1, and use +0x1280 as the
+control word and +0x1294 (pending1) as the frame-done register when
+the output mode is 1. Unit 0 keeps the original OR behaviour.
+---
+ hw/arm/nikon-z63-display.h | 24 +++++++++++++++++++-----
+ hw/arm/nikon-z63-scanout.h | 24 +++++++++++++++++-------
+ 2 files changed, 36 insertions(+), 12 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-display.h b/hw/arm/nikon-z63-display.h
+index 17e929b..7e365af 100644
+--- a/hw/arm/nikon-z63-display.h
++++ b/hw/arm/nikon-z63-display.h
+@@ -246,6 +246,7 @@ typedef struct Z63DispWin {
+     uint32_t size;
+     MemoryRegion region;
+     qemu_irq irq;               /* unit windows: DISP_0 / DISP_1 */
++    qemu_irq irq1;              /* unit 1 second output: DISP_1B */
+ } Z63DispWin;
+ 
+ typedef struct Z63Display {
+@@ -656,12 +657,21 @@ static const MemoryRegionOps z63_disp_cplx_ops = {
+ 
+ static void z63_disp_irq_update(Z63DispWin *w)
+ {
++    int lvl0 = !!(w->words[Z63_DISP_R_PEND0 / 4] &
++                  w->words[Z63_DISP_R_MASK0 / 4]);
++    int lvl1 = !!(w->words[Z63_DISP_R_PEND1 / 4] &
++                  w->words[Z63_DISP_R_MASK1 / 4]);
++
++    /* Unit 1's two outputs have separate interrupt sources: output 0 is
++     * DISP_1 (INTID 100, pending0) and output 1 is DISP_1B (INTID 101,
++     * pending1).  The firmware selects 0x65 when its output-1 state bit
++     * (+0x15CC) is set and its ISR then reads +0x1294.  Unit 0 has only
++     * DISP_0, so keep the old OR behaviour there. */
+     if (w->irq) {
+-        qemu_set_irq(w->irq,
+-                     (w->words[Z63_DISP_R_PEND0 / 4] &
+-                      w->words[Z63_DISP_R_MASK0 / 4]) ||
+-                     (w->words[Z63_DISP_R_PEND1 / 4] &
+-                      w->words[Z63_DISP_R_MASK1 / 4]));
++        qemu_set_irq(w->irq, lvl0 || (!w->irq1 && lvl1));
++    }
++    if (w->irq1) {
++        qemu_set_irq(w->irq1, lvl1);
+     }
+ }
+ 
+@@ -823,6 +833,10 @@ static void z63_display_init(Object *owner, MemoryRegion *sysmem,
+         d->unit[i].words = d->unit_regs[i];
+         d->unit[i].irq = qdev_get_gpio_in(gic,
+                                           Z63_GIC_SPI(Z63_SPI_DISP_0 + i));
++        if (i == 1) {
++            d->unit[i].irq1 = qdev_get_gpio_in(gic,
++                                               Z63_GIC_SPI(Z63_SPI_DISP_1B));
++        }
+         memory_region_init_io(&d->unit[i].region, owner, &z63_disp_win_ops,
+                               &d->unit[i], d->unit[i].name,
+                               d->unit[i].size);
+diff --git a/hw/arm/nikon-z63-scanout.h b/hw/arm/nikon-z63-scanout.h
+index d153f17..fa27eb2 100644
+--- a/hw/arm/nikon-z63-scanout.h
++++ b/hw/arm/nikon-z63-scanout.h
+@@ -108,6 +108,7 @@
+ #define Z63_DISP_R_H1        0x13a8
+ #define Z63_DISP_R_OUTLUT    0x1530
+ #define Z63_DISP_R_CONTROL   0x1200
++#define Z63_DISP_R_CONTROL1  0x1280
+ #define Z63_DISP_R_LAYERREQ  0x2684
+ #define Z63_DISP_R_FORMAT    0x2200
+ #define Z63_DISP_R_CANVAS    0x2204
+@@ -564,12 +565,17 @@ static void z63_scanout_update(void *opaque)
+ {
+     Z63Scanout *s = opaque;
+     DisplaySurface *surf;
+-    unsigned mode, w, h, fmt, enable, slot, drawn = 0;
++    unsigned mode, ctl_off, w, h, fmt, enable, slot, drawn = 0;
+     unsigned ox, oy;
+     uint32_t *dst;
+ 
+     z63_scanout_pick(s);
+     mode = z63_disp_reg(s, Z63_DISP_R_OUTMODE) & 1;
++    /* Each output of a unit has its own command word: +0x1200 for mode 0
++     * and +0x1280 for mode 1.  The Z 5II GUI drives output 1 through the
++     * descriptor at 0xA02808470 (field +4 == 1; its mode-setter writes
++     * +0x1284..+0x13b8 and its start sequence writes +0x1280). */
++    ctl_off = mode ? Z63_DISP_R_CONTROL1 : Z63_DISP_R_CONTROL;
+     w = z63_disp_reg(s, mode ? Z63_DISP_R_W1 : Z63_DISP_R_W0);
+     h = z63_disp_reg(s, mode ? Z63_DISP_R_H1 : Z63_DISP_R_H0);
+ 
+@@ -580,10 +586,9 @@ static void z63_scanout_update(void *opaque)
+                            mode ? Z63_DISP_R_H1 : Z63_DISP_R_H0);
+         return;
+     }
+-    if ((z63_disp_reg(s, Z63_DISP_R_CONTROL) & 3) != 3) {
++    if ((z63_disp_reg(s, ctl_off) & 3) != 3) {
+         z63_scanout_refuse(s, "the output is not running (+%#x is %#x)",
+-                           Z63_DISP_R_CONTROL,
+-                           z63_disp_reg(s, Z63_DISP_R_CONTROL));
++                           ctl_off, z63_disp_reg(s, ctl_off));
+         return;
+     }
+     enable = z63_disp_reg(s, Z63_DISP_R_ROIEN) & 0x3ff;
+@@ -742,14 +747,19 @@ static void z63_scanout_tick(void *opaque)
+     uint64_t before = s->frames_fetched;
+     bool latched;
+ 
++    unsigned mode, ctl_off, pend_off;
++
+     z63_scanout_pick(s);
+     u = &s->disp->unit[s->unit];
+     latched = z63_scanout_latch(s);
+     z63_scanout_update(s);
+-    if ((z63_disp_reg(s, Z63_DISP_R_CONTROL) & 3) == 3) {
+-        u->words[Z63_DISP_R_PEND0 / 4] |= 1;
++    mode = z63_disp_reg(s, Z63_DISP_R_OUTMODE) & 1;
++    ctl_off = mode ? Z63_DISP_R_CONTROL1 : Z63_DISP_R_CONTROL;
++    pend_off = mode ? Z63_DISP_R_PEND1 : Z63_DISP_R_PEND0;
++    if ((z63_disp_reg(s, ctl_off) & 3) == 3) {
++        u->words[pend_off / 4] |= 1;
+         if (s->frames_fetched != before) {
+-            u->words[Z63_DISP_R_PEND0 / 4] |= 0x10000;
++            u->words[pend_off / 4] |= 0x10000;
+             if (latched) {
+                 u->words[Z63_DISP_R_LAYERREQ / 4] = 0;
+             }
+-- 
+2.53.0
+

@@ -1,0 +1,813 @@
+From fc063ea14babbe5ab6182e07b0f41bd97f7d6189 Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Sat, 19 Dec 2026 15:48:52 +0800
+Subject: [PATCH 68/68] Z5II tools: UI driver, input provisioning and sensor
+ version fix
+
+Add the scripts used to drive and provision the Z5II machine:
+
+- z5ii_qemu_ui.py injects synthetic MCU key frames through the firmware's
+  MCU family2 route2 handler 0x40ff69c8, waits for one of the key-decode
+  calls (APPLV's sub_43671F8 return or any caller of the shared app key
+  read sub_42A8108) and returns the same thread to idle before releasing
+  the key. Paths come from Z5II_FW / Z5II_UI_QEMU and the environment
+  variables described in its header.
+- nand_provision.py writes the LI NISI container into ANAND volume 0 with
+  the firmware's own write routine 0x411590ec and lets the loader read it
+  back before saving the NAND image.
+- snor_user_build.py builds the synthetic 0x2680000-byte SNOR_USER image
+  from the LI container's kernel, device tree and initramfs plus the
+  tpj and vr components; its output matches c7131027...
+- snor_user_param_fix.py zeroes the object-34 loop counts that otherwise
+  wipe DRAM on this synthetic input; its output matches 62e4cd9e...
+- snor_user_sensor_version.py writes 11 00 at record 0x63 offset
+  +0x117014, matching the Z5II sensor version check at runtime 0x41146D70
+  (IDA static 0x4FFCDE8). The Z 6III field at +0x117ab4 is not read by
+  this firmware; the corrected image clears the capture-path error dialog
+  and matches 35cea8fb...
+
+The SNOR inputs are diagnostic inputs, not recovered per-unit NOR data.
+---
+ z5ii-tools/nand_provision.py           | 199 +++++++++++++++++
+ z5ii-tools/snor_user_build.py          | 128 +++++++++++
+ z5ii-tools/snor_user_param_fix.py      |  62 ++++++
+ z5ii-tools/snor_user_sensor_version.py |  61 ++++++
+ z5ii-tools/z5ii_qemu_ui.py             | 288 +++++++++++++++++++++++++
+ 5 files changed, 738 insertions(+)
+ create mode 100755 z5ii-tools/nand_provision.py
+ create mode 100755 z5ii-tools/snor_user_build.py
+ create mode 100755 z5ii-tools/snor_user_param_fix.py
+ create mode 100755 z5ii-tools/snor_user_sensor_version.py
+ create mode 100755 z5ii-tools/z5ii_qemu_ui.py
+
+diff --git a/z5ii-tools/nand_provision.py b/z5ii-tools/nand_provision.py
+new file mode 100755
+index 0000000..0bd737f
+--- /dev/null
++++ b/z5ii-tools/nand_provision.py
+@@ -0,0 +1,199 @@
++#!/usr/bin/env python3
++"""Z5II adaptation of the Z 6III NAND provisioning tool.
++
++Writes the Z5II `li` NISI container into the NAND image with the firmware's
++own ANAND volume-0 write, so the RTOS's STSQNAND task can load Linux out of
++NAND on later boots.
++
++Validated 2026-12-17 on QEMU Z5II (eg2270_0120i0.bi):
++
++    STSQNAND task 0x40d6de64
++      -> 0x411592a4 mount ANAND store (formats an erased chip)
++      -> 0x41158ec0
++      -> 0x40c9de88 Linux loader  [break at 0x40d6de88 = before this call]
++             -> 0x41158fa0(0, 1, 0xa07800000)   read volume 0, unit 0
++             -> 0x411590ec(0, units, src)       write volume 0, units
++          the write API is the one called at 0x40c9ea0c (write-then-verify
++          loop in 0x40c9e980)
++
++At the breakpoint the store is already mounted and formatted.  The li file
++is placed raw at LI_ADDR (0xa30000000, verified intact at that point) by
++QEMU's generic loader; the script calls 0x411590ec(start=0, count=units,
++src=LI_ADDR), waits for its return to the same breakpoint, then checks the
++loader's unit-0 read returns 0 and reads back "NISI" at 0xa07800000.
++
++The NAND image is opened through `-machine nand=<file>`; the QEMU model
++creates it erased when absent and writes every program/erase through.
++
++What this is: provisioning, like the Z 6III tool -- an input file made once,
++recorded with hashes.  What it is not: part of a normal boot, or a claim
++about how the body's NAND was laid out beyond what the firmware's own write
++produced.
++"""
++import argparse, hashlib, json, os, re, socket, struct, subprocess, sys, time
++
++BREAK = 0x40d6de88          # STSQNAND task, right before the Linux read call
++READ_DONE = 0x40c9ded4      # after the unit-0 read in 0x40c9de88
++WRITE = 0x411590ec          # sub(w0=start_unit, w1=units, x2=src)
++LI_ADDR = 0xa30000000       # scratch DRAM, verified intact at BREAK
++WIN_ADDR = 0xa07800000
++
++
++class Rsp:
++    def __init__(self, port):
++        for _ in range(100):
++            try:
++                self.s = socket.create_connection(("127.0.0.1", port), 600)
++                break
++            except OSError:
++                time.sleep(0.2)
++        else:
++            sys.exit("no gdbstub on port %d" % port)
++        self.buf = b""
++
++    def send(self, cmd):
++        self.s.sendall(b"$" + cmd + b"#%02x" % (sum(cmd) & 0xff))
++        while True:
++            c = self.s.recv(1)
++            if c == b"+":
++                return
++            if not c:
++                raise EOFError
++
++    def recv(self):
++        while True:
++            i = self.buf.find(b"#")
++            if i >= 0 and len(self.buf) >= i + 3:
++                body = self.buf[self.buf.find(b"$") + 1:i]
++                self.buf = self.buf[i + 3:]
++                self.s.sendall(b"+")
++                return body.decode()
++            d = self.s.recv(65536)
++            if not d:
++                raise EOFError
++            self.buf += d
++
++    def cmd(self, c):
++        self.send(c)
++        return self.recv()
++
++    def regs(self):
++        g = self.cmd(b"g")
++        return [int.from_bytes(bytes.fromhex(g[i * 16:(i + 1) * 16]), "little")
++                for i in range(34)]
++
++    def setreg(self, n, v):
++        r = self.cmd(b"P%x=%s" % (n, v.to_bytes(8, "little").hex().encode()))
++        if r != "OK":
++            sys.exit("cannot set register %d: %r" % (n, r))
++
++    def mem(self, addr, n):
++        r = self.cmd(b"m%x,%x" % (addr, n))
++        return bytes.fromhex(r) if not r.startswith("E") else None
++
++    def run_to(self, addr):
++        """Continue to a breakpoint at addr; return the stopping thread."""
++        self.cmd(b"Z0,%x,4" % addr)
++        self.send(b"c")
++        stop = self.recv()
++        self.cmd(b"z0,%x,4" % addr)
++        m = re.search(r"thread:([0-9a-fp.]+);", stop)
++        if m:
++            self.cmd(b"Hg" + m.group(1).encode())
++        return m.group(1) if m else "?"
++
++
++def sha256(path):
++    h = hashlib.sha256()
++    with open(path, "rb") as f:
++        for chunk in iter(lambda: f.read(1 << 20), b""):
++            h.update(chunk)
++    return h.hexdigest()
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
++    for a in ("qemu", "eg", "loader", "mcu-image", "snor-user", "li", "nand"):
++        ap.add_argument("--" + a, required=True)
++    ap.add_argument("--port", type=int, default=41235)
++    ap.add_argument("--settle", type=float, default=0,
++                    help="seconds to let the boot carry on after the check")
++    a = ap.parse_args()
++
++    li = open(a.li, "rb").read()
++    if li[:4] != b"NISI":
++        sys.exit("%s is not a NISI container" % a.li)
++    units = 0
++    for o in range(0x20, 0x60, 0x10):
++        start, count = struct.unpack_from("<II", li, o)
++        units = max(units, start + count)
++    if units * 2048 > len(li) or units >= 0x10000:
++        sys.exit("NISI table says %d units, file has %d bytes" % (units, len(li)))
++    if os.path.exists(a.nand) and os.path.getsize(a.nand) not in (0, 138412032):
++        sys.exit("%s exists and is not a NAND chip image" % a.nand)
++
++    log = open(a.nand + ".qemu.log", "w")
++    q = subprocess.Popen([
++        a.qemu, "-machine",
++        "nikon-z63,loader=%s,mcu-image=%s,snor-user=%s,nand=%s"
++        % (a.loader, a.mcu_image, a.snor_user, a.nand),
++        "-cpu", "cortex-a53", "-smp", "4,maxcpus=5", "-bios", a.eg,
++        "-device", "loader,file=%s,addr=0x%x,force-raw=on" % (a.li, LI_ADDR),
++        "-serial", "null", "-monitor", "none", "-display", "none",
++        "-gdb", "tcp:127.0.0.1:%d" % a.port, "-S"], stdout=log, stderr=log)
++    try:
++        r = Rsp(a.port)
++        r.cmd(b"qSupported:multiprocess+")
++        r.cmd(b"?")
++        th = r.run_to(BREAK)
++        head = r.mem(LI_ADDR, 0x10)
++        w = r.mem(WIN_ADDR, 0x10)
++        print("stopped in STSQNAND (%s); li at 0x%x %s; window before: %s"
++              % (th, LI_ADDR, "intact" if head == li[:0x10] else "CHANGED",
++                 "empty" if w == b"\0" * 16 else w.hex()))
++        if head != li[:0x10]:
++            sys.exit("the li copy at 0x%x was overwritten before STSQNAND"
++                     % LI_ADDR)
++        regs = r.regs()
++        r.setreg(0, 0)
++        r.setreg(1, units)
++        r.setreg(2, LI_ADDR)
++        r.setreg(30, BREAK)
++        r.setreg(32, WRITE)
++        t0 = time.time()
++        r.run_to(BREAK)
++        result = r.regs()[0] & 0xffffffff
++        print("sub_411590ec(0, %d, 0x%x) = %d after %.1f s"
++              % (units, LI_ADDR, result, time.time() - t0))
++        if result != 0:
++            sys.exit("the store refused the write")
++        assert r.regs()[31] == regs[31], "stack pointer moved"
++        r.run_to(READ_DONE)       # the loader reads unit 0 back immediately
++        rd = r.regs()[0] & 0xffffffff
++        got = r.mem(WIN_ADDR, 0x10)
++        print("loader unit-0 read returned %d, window: %s"
++              % (rd, got.hex() if got else "unreadable"))
++        if rd != 0 or got[:4] != b"NISI":
++            sys.exit("the loader could not read the provisioned header back")
++        if a.settle:
++            r.send(b"c")
++            time.sleep(a.settle)
++    finally:
++        q.terminate()
++        q.wait()
++        log.close()
++    rec = {
++        "nand": a.nand, "nand_sha256": sha256(a.nand),
++        "li": a.li, "li_sha256": sha256(a.li), "units": units,
++        "eg_sha256": sha256(a.eg), "tool_sha256": sha256(__file__),
++        "how": "Z5II STSQNAND task (0x40d6de64) break at 0x40d6de88, then "
++               "0x411590ec(0, units, 0xa30000000) (ANAND volume 0), "
++               "checked by the loader's own unit-0 read; synthetic "
++               "provisioning input, not a claim about the body's NAND",
++    }
++    json.dump(rec, open(a.nand + ".json", "w"), indent=1)
++    print(json.dumps(rec, indent=1))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/z5ii-tools/snor_user_build.py b/z5ii-tools/snor_user_build.py
+new file mode 100755
+index 0000000..747d483
+--- /dev/null
++++ b/z5ii-tools/snor_user_build.py
+@@ -0,0 +1,128 @@
++#!/usr/bin/env python3
++"""Build the synthetic Z5II SNOR_USER image used for QEMU bring-up.
++
++The Z5II RTOS reads the expanded Linux members out of the 0x2680000-byte
++SNOR_USER window (0x45980000-0x48000000) instead of loading a fixed DRAM
++placement.  This script lays out the same synthetic image used to bring the
++machine up:
++
++  0x45980000  zeroed 0x2680000-byte window
++  0x45a3fffc  ... ENDM subpartition sentinels (see ENDM_OFFSETS below)
++  0x462e0000  _tpj01_0210.bin  (0xe000 bytes)
++  0x46300000  vr2270_010000.bi (0xccc06 bytes)
++  0x46400000  arm64 kernel Image extracted from li2270_0120i0.bi
++  0x469e0000  /chosen-bearing device tree extracted from the LI container
++  0x46a00000  gzip initramfs extracted from the LI container
++
++The LI members are selected by content: the gzip member is the initramfs,
++the member with the "ARM\x64" Image footer is the kernel, and the device
++tree is the FDT whose memory@ reg declares the 0x0A07800000 window.  No
++bytes are guessed; with the firmware files listed in SHA256SUMS this
++reproduces snor_user_z5ii.bin (sha256 c7131027...).
++
++Then run snor_user_param_fix.py to zero the object-34 loop counts.  The
++resulting image is a diagnostic input, not recovered per-unit NOR data.
++"""
++import argparse
++import hashlib
++import struct
++import sys
++from pathlib import Path
++
++SNOR_BASE = 0x45980000
++SNOR_SIZE = 0x2680000
++ENDM_OFFSETS = [
++    0x45a3fffc, 0x45a5fffc, 0x45c58000, 0x45d3c0a6,
++    0x45dbfff8, 0x45ddfff8, 0x45dffff8, 0x462dfffc, 0x462ffffc,
++]
++TPJ_ADDR = 0x462e0000
++VR_ADDR = 0x46300000
++KERNEL_ADDR = 0x46400000
++DTB_ADDR = 0x469e0000
++INITRD_ADDR = 0x46a00000
++LINUX_WINDOW = struct.pack(">QQ", 0x0A07800000, 0x0D400000)
++
++
++def sha256(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++def li_members(li):
++    if len(li) < 0x30 or li[:4] != b"NISI":
++        sys.exit("input is not a NISI LI container")
++    count = struct.unpack_from("<I", li, 0x10)[0]
++    if count == 0 or 0x20 + count * 16 > len(li):
++        sys.exit("LI directory does not fit the container")
++    members = []
++    for i in range(count):
++        first, blocks, nbytes = struct.unpack_from("<IIQ", li, 0x20 + i * 16)
++        off = first << 11
++        if nbytes == 0 or off + nbytes > len(li) or \
++                blocks != (nbytes + 0x7FF) // 0x800:
++            sys.exit("LI member %d contradicts its directory entry" % i)
++        members.append(li[off:off + nbytes])
++    return members
++
++
++def split_li(li):
++    kernel = initrd = None
++    dtbs = []
++    for i, m in enumerate(li_members(li)):
++        if len(m) >= 2 and m[:2] == b"\x1f\x8b":
++            initrd = m
++        elif len(m) >= 0x3c and m[0x38:0x3c] == b"ARM\x64":
++            kernel = m
++        elif len(m) >= 4 and m[:4] == b"\xd0\x0d\xfe\xed":
++            dtbs.append(m)
++        else:
++            sys.exit("LI member %d is not kernel, initramfs or dtb" % i)
++    if kernel is None or initrd is None or not dtbs:
++        sys.exit("LI container lacks kernel, initramfs or device tree")
++    matching = [m for m in dtbs if LINUX_WINDOW in m]
++    if len(matching) != 1:
++        sys.exit("expected one device tree declaring the 0x0A07800000 window, "
++                 "found %d" % len(matching))
++    return kernel, matching[0], initrd
++
++
++def put(snor, addr, data, name):
++    off = addr - SNOR_BASE
++    if off < 0 or off + len(data) > len(snor):
++        sys.exit("%s does not fit the SNOR_USER window" % name)
++    snor[off:off + len(data)] = data
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    ap.add_argument("--li", required=True, help="li2270_0120i0.bi")
++    ap.add_argument("--tpj", required=True, help="_tpj01_0210.bin")
++    ap.add_argument("--vr", required=True, help="vr2270_010000.bi")
++    ap.add_argument("--out", required=True, help="output SNOR_USER image")
++    a = ap.parse_args()
++
++    li = Path(a.li).read_bytes()
++    tpj = Path(a.tpj).read_bytes()
++    vr = Path(a.vr).read_bytes()
++    kernel, dtb, initrd = split_li(li)
++
++    snor = bytearray(SNOR_SIZE)
++    for addr in ENDM_OFFSETS:
++        put(snor, addr, b"ENDM", "ENDM sentinel")
++    put(snor, TPJ_ADDR, tpj, "tpj")
++    put(snor, VR_ADDR, vr, "vr")
++    put(snor, KERNEL_ADDR, kernel, "kernel")
++    put(snor, DTB_ADDR, dtb, "dtb")
++    put(snor, INITRD_ADDR, initrd, "initramfs")
++
++    out = bytes(snor)
++    Path(a.out).write_bytes(out)
++    print("kernel %d bytes at %#x" % (len(kernel), KERNEL_ADDR))
++    print("dtb    %d bytes at %#x" % (len(dtb), DTB_ADDR))
++    print("initrd %d bytes at %#x" % (len(initrd), INITRD_ADDR))
++    print("out sha256 %s" % sha256(out))
++    print("classification: synthetic SNOR_USER input; run "
++          "snor_user_param_fix.py to clear object-34 counts")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/z5ii-tools/snor_user_param_fix.py b/z5ii-tools/snor_user_param_fix.py
+new file mode 100755
+index 0000000..fd9369e
+--- /dev/null
++++ b/z5ii-tools/snor_user_param_fix.py
+@@ -0,0 +1,62 @@
++#!/usr/bin/env python3
++"""Z5II: clear the two 0xFFFFFFFF count fields that crash the RTOS boot.
++
++Background (measured 2026-12-17 on QEMU Z5II, eg2270_0120i0.bi):
++  The RTOS boot stalled in the kernel assert at 0x401891B4 (hlt #0xb)
++  inside the IRQ-entry hook 0x40189164, because CPU0's per-CPU nest counter
++  had been zeroed.  A hardware watchpoint on the APCB showed the real
++  culprit: CPU2's config builder 0x40dade30 had a loop with count
++  [object 34 + 0x2c] = 0xFFFFFFFF (and rows [+0x30]), writing 4-byte values
++  across DRAM from 0xA036900E0 upward and wiping the APCBs.
++
++  Object 34 (id 0x22) is the 0xE00-byte slice at offset 0xDB00 of the SNOR
++  parameter partition 0x462E0000 (object table entry 0x22).  The loader
++  0x40d70d90 copies it from SNOR 0x462EDB00; in our synthetic SNOR_USER
++  those bytes held 0xFF because they sit in the FF tail of the `tpj` file
++  placed at 0x462E0000.
++
++  This script is the minimal synthetic unblock: zero 12 bytes at
++  0x462EDB2C..0x462EDB37 (object 34 fields +0x2c, +0x30, +0x34) so the loop
++  counts read 0.  The body's real factory parameter partition is still
++  unknown (a real per-unit SNOR dump via SAPP nor-read would replace this).
++
++  It is a diagnostic input, not recovered calibration.  Applied to the
++  image from snor_user_build.py, the result is the 0x2680000-byte
++  SNOR_USER image the machine boots with (sha256 62e4cd9e...).
++"""
++import hashlib
++import sys
++from pathlib import Path
++
++SNOR_BASE = 0x45980000
++PATCH_BASE = 0x462E0000 + 0xDB00 + 0x2C   # object 34 fields +0x2c..+0x38
++PATCH_LEN = 12
++
++
++def sha(p):
++    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
++
++
++def main():
++    if len(sys.argv) != 3:
++        sys.exit(__doc__.splitlines()[0] + "\nusage: snor_user_param_fix.py "
++                 "<snor_in.bin> <snor_out.bin>")
++    src, dst = Path(sys.argv[1]), Path(sys.argv[2])
++    data = bytearray(src.read_bytes())
++    if len(data) != 0x2680000:
++        sys.exit("input must be the 0x2680000 SNOR_USER image")
++    off = PATCH_BASE - SNOR_BASE
++    before = bytes(data[off:off + PATCH_LEN])
++    data[off:off + PATCH_LEN] = b"\x00" * PATCH_LEN
++    dst.write_bytes(bytes(data))
++    print("patched %#x..%#x: %s -> %s"
++          % (PATCH_BASE, PATCH_BASE + PATCH_LEN - 1,
++             before.hex(), "00" * PATCH_LEN))
++    print("in  sha256 %s" % sha(src))
++    print("out sha256 %s" % sha(dst))
++    print("classification: synthetic unblock (zeroed object-34 loop counts), "
++          "not recovered calibration")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/z5ii-tools/snor_user_sensor_version.py b/z5ii-tools/snor_user_sensor_version.py
+new file mode 100755
+index 0000000..0c3daa0
+--- /dev/null
++++ b/z5ii-tools/snor_user_sensor_version.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""Set the Z5II sensor version field in SNOR_USER record 0x63.
++
++The Z5II firmware validates the image-sensor record before the capture path
++starts.  The check at runtime 0x41146D70 (IDA static 0x4FFCDE8) reads the two
++bytes at record offset +0x117014:
++
++  b0 = record[0x117014]
++  b1 = record[0x117015]
++  version = (b0 << 4) | (b1 >> 4)
++
++It returns error bit 0x400 when version < 0x100, and bit 0x200 when b0 !=
++0x11; either bit ends in the "Error. Turn the camera off and then on again."
++dialog.  The Z 6III's version offset (+0x117ab4) is not read by this
++firmware.  Record 0x63 lives at SNOR_USER + 0x2500000 (0x47e80000).
++
++This script writes b0 = 0x11 and b1 = 0x00 at that field.  It is a synthetic
++input fix for the bring-up image, not recovered calibration; the rest of the
++record remains as built by snor_user_build.py.
++
++    snor_user_sensor_version.py <snor_in.bin> <snor_out.bin>
++"""
++import hashlib
++import sys
++from pathlib import Path
++
++SNOR_SIZE = 0x2680000
++RECORD_OFFSET = 0x47E80000 - 0x45980000
++VERSION_OFFSET = 0x117AB4  # Z 6III; kept only for the diagnostic below
++Z5II_VERSION_OFFSET = 0x117014
++Z5II_VERSION = b"\x11\x00"
++
++
++def sha(path):
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
++
++
++def main():
++    if len(sys.argv) != 3:
++        sys.exit(__doc__.splitlines()[0] + "\nusage: snor_user_sensor_version.py "
++                 "<snor_in.bin> <snor_out.bin>")
++    src, dst = Path(sys.argv[1]), Path(sys.argv[2])
++    data = bytearray(src.read_bytes())
++    if len(data) != SNOR_SIZE:
++        sys.exit("input must be the 0x%x-byte SNOR_USER image" % SNOR_SIZE)
++    off = RECORD_OFFSET + Z5II_VERSION_OFFSET
++    before = bytes(data[off:off + 2])
++    data[off:off + 2] = Z5II_VERSION
++    dst.write_bytes(bytes(data))
++    print("patched record 0x63 +0x%x..+0x%x: %s -> %s"
++          % (Z5II_VERSION_OFFSET, Z5II_VERSION_OFFSET + 1, before.hex(),
++             Z5II_VERSION.hex()))
++    print("in  sha256 %s" % sha(src))
++    print("out sha256 %s" % sha(dst))
++    print("note: the Z6III offset +0x%x is not used by the Z5II check; this "
++          "is a synthetic input fix, not recovered calibration"
++          % VERSION_OFFSET)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/z5ii-tools/z5ii_qemu_ui.py b/z5ii-tools/z5ii_qemu_ui.py
+new file mode 100755
+index 0000000..80d257e
+--- /dev/null
++++ b/z5ii-tools/z5ii_qemu_ui.py
+@@ -0,0 +1,288 @@
++#!/usr/bin/env python3
++"""Drive the Z5II QEMU UI with synthetic MCU switch frames and save screenshots.
++
++Run from the patched QEMU tree:
++
++  Z5II_UI_NATURAL=1 Z5II_UI_SEQ=menu,left,down \
++      python3 z5ii-tools/z5ii_qemu_ui.py
++
++When run from this repository's copy instead, point it at the tree and
++firmware folder with Z5II_FW and Z5II_UI_QEMU.
++
++Environment:
++  Z5II_FW              folder holding the Z5II firmware files
++  Z5II_UI_QEMU         qemu-system-aarch64 binary
++  Z5II_UI_GDB          gdb-multiarch binary (default: gdb-multiarch)
++  Z5II_UI_SNOR         SNOR_USER image, relative to Z5II_FW unless absolute
++                       (default: snor_user.bin)
++  Z5II_UI_NAND         NAND image, relative to Z5II_FW unless absolute
++                       (default: nand.img)
++  Z5II_UI_SEQ          comma-separated keys to tap after boot/menu setup
++  Z5II_UI_OUT          screenshot prefix (default: /tmp/z5ui)
++  Z5II_UI_NATURAL=1    skip the GDB menu transition and let the firmware's
++                       own APPLV MENU path open the menu
++  Z5II_UI_MACHINE_EXTRA extra -machine options appended verbatim
++  Z5II_UI_PORT         GDB stub TCP port (default: 12449)
++  Z5II_UI_AFTER        extra seconds to wait after the screen settles
++  Z5II_UI_DEBUG=1      show gdb output
++
++Keys currently mapped (payload byte offsets):
++  right=34, left=35, up=36, down=37, center=42 (submenu/enter),
++  menu=67, ok=74 (confirm/toggle), i=72
++The frame is injected through the firmware's MCU family2 route2 handler
++0x40ff69c8.  Each tap holds the key until the firmware reaches the APPLV or
++APPMENU key-decode point, waits for that thread to return to idle, then
++releases it, so one tap always yields exactly one decoded key event.
++The QEMU machine's liveview-ready shim (on by default) supplies the APPLV
++live-view readiness words, so with Z5II_UI_NATURAL=1 the synthetic MENU key
++runs the firmware's own SCRTRANS/app switch without any GDB state pokes.
++"""
++import hashlib
++import os
++import shutil
++import subprocess
++import time
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++QEMU_TREE = HERE.parent
++FW = os.environ.get("Z5II_FW", str(QEMU_TREE.parent / "z5ii-fw"))
++QEMU = os.environ.get(
++    "Z5II_UI_QEMU", str(QEMU_TREE / "build" / "qemu-system-aarch64"))
++GDB = os.environ.get("Z5II_UI_GDB", "gdb-multiarch")
++PORT = int(os.environ.get("Z5II_UI_PORT", "12449"))
++OUT = os.environ.get("Z5II_UI_OUT", "/tmp/z5ui")
++SEQ = [s.strip() for s in os.environ.get("Z5II_UI_SEQ", "").split(",") if s.strip()]
++AFTER = float(os.environ.get("Z5II_UI_AFTER", "1.0"))
++NATURAL = os.environ.get("Z5II_UI_NATURAL", "") not in ("", "0")
++DEBUG = os.environ.get("Z5II_UI_DEBUG", "") not in ("", "0")
++MACHINE_EXTRA = os.environ.get("Z5II_UI_MACHINE_EXTRA", "")
++SNOR = os.environ.get("Z5II_UI_SNOR", "snor_user.bin")
++NAND = os.environ.get("Z5II_UI_NAND", "nand.img")
++PLUGIN = os.environ.get("Z5II_UI_PLUGIN", "")
++
++
++def fw_path(name):
++    return name if os.path.isabs(name) else os.path.join(FW, name)
++
++KEY_OFF = {"right": 34, "left": 35, "up": 36, "down": 37,
++           "center": 42, "menu": 67, "ok": 74, "i": 72}
++IDLE = 0x40189A9C
++KEY_FRAME = 0x40FF69C8
++# Return addresses of the firmware key-decode calls: APPLV's key read
++# (sub_43671F8) and every caller of the shared app key read (sub_42A8108),
++# which covers APPMENU and the other app/dialog screens.
++KEY_DECODE = (
++    0x40392314, 0x403925AC, 0x4039264C, 0x403F328C, 0x403F3404,
++    0x4040D008, 0x40411BC0, 0x404126E8, 0x40495F28, 0x40495F68,
++    0x40513560, 0x40519418, 0x4061169C, 0x4062B2A0, 0x4062EB4C,
++    0x4062EC14, 0x4064E684, 0x40697270, 0x40697284,
++)
++PPM = OUT + ".ppm"
++
++
++def frame_sets(off, val):
++    return f"""set {{unsigned long long}}0xa02f9e7d0 = 0x00000000007c0202
++set {{unsigned long long}}0xa02f9e7d8 = 0xa02f9e7e8
++set {{unsigned long long}}0xa02f9e7e0 = 0x0000010100000000
++set {{unsigned long long}}0xa02f9e7e8 = 0
++set {{unsigned char}}0xa02f9e7e8 = 0x01
++set {{unsigned char}}0xa02f9e7ec = 0x01
++set {{unsigned char}}0xa02f9e7f7 = 0x06
++set {{unsigned char}}{0xa02f9e7e8 + off:#x} = {val}
++"""
++
++
++def main():
++    for suffix in (".serial", ".ppm"):
++        try:
++            os.remove(OUT + suffix)
++        except FileNotFoundError:
++            pass
++    log = open(OUT + ".log", "w")
++    machine = (
++        f"nikon-z63,loader={os.path.join(FW, 'LOADER')}"
++        f",mcu-image={os.path.join(FW, 'ex2270_010000.bi')}"
++        f",li-image={os.path.join(FW, 'li2270_0120i0.bi')}"
++        f",cpu3-entry=0xa07800000"
++        f",snor-user={fw_path(SNOR)}"
++        f",nand={fw_path(NAND)}"
++        f",mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7"
++        f",scanout-dump={PPM}{MACHINE_EXTRA}"
++    )
++    qemu = subprocess.Popen([
++        QEMU,
++        "-machine", machine,
++        "-cpu", "cortex-a53", "-smp", "4,maxcpus=5",
++        "-bios", os.path.join(FW, "eg2270_0120i0.bi"),
++        "-serial", "file:" + OUT + ".serial",
++        "-display", "none",
++    ] + (["-plugin", PLUGIN] if PLUGIN else []) + [
++        "-gdb", "tcp::%d" % PORT,
++    ], stdout=log, stderr=subprocess.STDOUT)
++
++    def gdb_call(fn, x0, x1, tag):
++        cmd = f"""set pagination off
++set confirm off
++target remote :{PORT}
++hbreak *0x40189a9c
++continue
++set $x0 = {x0:#x}
++set $x1 = {x1:#x}
++set $x30 = 0x40189a9c
++set $pc = {fn:#x}
++delete 1
++detach
++quit
++"""
++        path = "/tmp/z5ui-%s.gdb" % tag
++        open(path, "w").write(cmd)
++        subprocess.run([GDB, "-batch", "-x", path], check=True,
++                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
++
++    def snap(name):
++        shutil.copyfile(PPM, OUT + "_" + name + ".ppm")
++
++    def ppm_hash():
++        try:
++            return hashlib.sha256(open(PPM, "rb").read()).hexdigest()
++        except OSError:
++            return None
++
++    def tap(off, name):
++        # Deterministic tap: hold the key until the firmware key decode point
++        # is reached once, return to idle, then release before the next poll.
++        before = ppm_hash()
++        decode_bps = []
++        for idx, addr in enumerate(KEY_DECODE, start=2):
++            decode_bps.append(f"hbreak *{addr:#x}\ncondition {idx} $x0 != 0")
++        decode_delete = "delete " + " ".join(
++            str(i) for i in range(2, 2 + len(KEY_DECODE)))
++        idle_bp = 2 + len(KEY_DECODE)
++        cmd = f"""set pagination off
++set confirm off
++target remote :{PORT}
++hbreak *{IDLE:#x}
++condition 1 $_thread == 1
++continue
++{frame_sets(off, 1)}
++set $x0 = 1
++set $x1 = 0xa02f9e7d0
++set $x30 = {IDLE:#x}
++set $pc = {KEY_FRAME:#x}
++delete 1
++{chr(10).join(decode_bps)}
++continue
++set $key_thread = $_thread
++{decode_delete}
++hbreak *{IDLE:#x}
++condition {idle_bp} $_thread == $key_thread
++continue
++{frame_sets(off, 0)}
++set $x0 = 1
++set $x1 = 0xa02f9e7d0
++set $x30 = {IDLE:#x}
++set $pc = {KEY_FRAME:#x}
++delete {idle_bp}
++detach
++quit
++"""
++        path = "/tmp/z5ui-%s.gdb" % name
++        open(path, "w").write(cmd)
++        subprocess.run([GDB, "-batch", "-x", path], check=True,
++                       stdout=None if DEBUG else subprocess.DEVNULL,
++                       stderr=None if DEBUG else subprocess.DEVNULL, timeout=30)
++        # Wait for scanout-dump to publish a new frame and for it to settle
++        # (menus can pass through intermediate highlight/transition frames).
++        deadline = time.time() + max(AFTER, 8.0)
++        last = before
++        last_change = time.time()
++        while time.time() < deadline:
++            time.sleep(0.25)
++            h = ppm_hash()
++            if h != last:
++                last = h
++                last_change = time.time()
++            if (last is not None and before is not None and last != before
++                    and time.time() - last_change >= 1.5):
++                break
++        time.sleep(0.2)
++        snap(name)
++
++    try:
++        # Wait for the Linux shell banner as a boot-complete marker.
++        serial = OUT + ".serial"
++        deadline = time.time() + 35
++        while time.time() < deadline:
++            try:
++                if b"Enter 'help'" in open(serial, "rb").read():
++                    break
++            except OSError:
++                pass
++            time.sleep(0.5)
++        time.sleep(1.5)
++
++        def open_menu():
++            gdb_call(0x4038E544, 0xA028342C8, 0x20002, "scr")  # APPLV -> APPMENU
++            time.sleep(1.5)
++            ev4 = f"""set pagination off
++set confirm off
++target remote :{PORT}
++hbreak *0x40189a9c
++continue
++set {{unsigned int}}0xa02f9e7d0 = 1
++set {{unsigned int}}0xa02f9e7d4 = 0
++set $x0 = 4
++set $x1 = 0xa02f9e7d0
++set $x30 = 0x40189a9c
++set $pc = 0x40d32f1c
++delete 1
++detach
++quit
++"""
++            open("/tmp/z5ui-ev4.gdb", "w").write(ev4)
++            subprocess.run([GDB, "-batch", "-x", "/tmp/z5ui-ev4.gdb"], check=True,
++                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
++            time.sleep(0.5)
++            gdb_call(0x40D32F1C, 3, 0, "ev3")
++            time.sleep(0.8)
++            gdb_call(0x40D32F1C, 2, 0, "ev2")
++            time.sleep(2.8)
++
++        if not NATURAL:
++            open_menu()
++            # If the menu did not paint (timing/boot race), retry the transition once.
++            try:
++                body = open(PPM, "rb").read().split(b"\n", 3)[3]
++                painted = sum(1 for b in body[::4096] if b)
++            except Exception:
++                painted = 0
++            if painted < 10:
++                print("first menu transition did not paint; retrying")
++                open_menu()
++        snap("00_base")
++        for idx, key in enumerate(SEQ, 1):
++            if key not in KEY_OFF:
++                raise SystemExit("unknown key: " + key)
++            tap(KEY_OFF[key], "%02d_%s" % (idx, key))
++        print("done")
++    finally:
++        qemu.terminate()
++        try:
++            qemu.wait(5)
++        except subprocess.TimeoutExpired:
++            qemu.kill()
++        log.close()
++    try:
++        from PIL import Image
++        import glob
++        for p in sorted(glob.glob(OUT + "_*.ppm")):
++            im = Image.open(p)
++            im.save(p[:-4] + ".png")
++            im.resize((640, 480)).save(p[:-4] + "_small.png")
++    except Exception as e:
++        print("PIL conversion skipped:", e)
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.53.0
+

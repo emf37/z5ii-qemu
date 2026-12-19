@@ -1,0 +1,72 @@
+From 2c9fccb3b3a0f7659b3fad02d7fab2dc1f3deaba Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150561+emf37@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:08:12 +0800
+Subject: [PATCH 65/68] Z5II: capture-sync stand-in with the real body MCU
+
+-machine mcu-capture-sync=on was attached to the synthetic body-MCU
+peer's Z63Mcu state, but the Z5II runs the real ex2270 MCU on the
+Cortex-M4, where the capture-sync answer wire is not modelled. Attach
+the same declared stand-in to the EXPEED side when the real MCU is
+built: arm the timer, drive the done bit into GPIO port 3 bit 7, and
+forward EXPEED GPIO writes to the MCU output lines. This keeps CAPSEQ
+from waiting forever without claiming a hardware wire that is absent.
+---
+ hw/arm/nikon-z63.c | 28 +++++++++++++++++++++++++---
+ 1 file changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index e2bd804..26e78e9 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -2174,8 +2174,14 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
+         z63_wires_parse(s);
+     }
+     if (s->real_mcu_built && addr < 0x100 && !(addr % 4)) {
+-        return z63_gpio_board_inputs(s, addr,
+-            z63_wires_mcu_levels(s, addr / 4, s->gpio_config[0][addr / 4]));
++        uint16_t v = z63_wires_mcu_levels(s, addr / 4,
++                                          s->gpio_config[0][addr / 4]);
++
++        if (s->mcu.capsync && s->mcu.capsync_timer && addr == 0x00c) {
++            v = (v & ~(1u << Z63_MCU_CAPSYNC_DONE)) |
++                (s->mcu.capsync_done << Z63_MCU_CAPSYNC_DONE);
++        }
++        return z63_gpio_board_inputs(s, addr, v);
+     }
+ 
+     /*
+@@ -2307,7 +2313,9 @@ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+     config = &s->gpio_config[addr / 0x100][(addr % 0x100) / 4];
+     mask = value >> 16;
+     *config = (*config & ~mask) | ((uint16_t)value & mask);
+-    if (s->mcu_peer && addr < 0x100 && !(addr % 4)) {
++    if ((s->mcu_peer || (s->real_mcu_built && s->mcu.capsync &&
++                         s->mcu.capsync_timer)) &&
++        addr < 0x100 && !(addr % 4)) {
+         z63_mcu_gpio_out(&s->mcu, addr / 4, *config);
+     }
+     if (!s->wires_parsed) {
+@@ -5144,6 +5152,20 @@ static void z63_init(MachineState *machine)
+         z63_stm32_init(&s->real_mcu, OBJECT(machine), s->mcu_image, NULL,
+                        &error_fatal);
+         s->real_mcu_built = true;
++        /* -machine mcu-capture-sync=on was written for the synthetic peer's
++         * Z63Mcu; the real MCU has no capture-sync wire modelled (nikon-
++         * z63-mcu.h). Attach the same declared stand-in to the EXPEED side
++         * when it is requested, so CAPSEQ is not left waiting forever just
++         * because the body's answer wire is absent. */
++        if (s->mcu.capsync) {
++            s->mcu.ext = &s->extint;
++            s->mcu.capsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                                z63_mcu_capsync_fire,
++                                                &s->mcu);
++            error_report("Z63_MCU: capture-sync stand-in attached to the "
++                         "EXPEED side with the real MCU (DECLARED, "
++                         "nikon-z63-mcu.h)");
++        }
+         /* Its clock: running and set, by default (nikon-z63-stm32.h). */
+         if (!z63_stm32_rtc_option(&s->real_mcu, s->mcu_rtc, &error_fatal)) {
+             return;
+-- 
+2.53.0
+

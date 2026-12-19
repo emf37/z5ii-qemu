@@ -1,0 +1,242 @@
+From c4286c8457518b7f85c206224540c41d615bd3f6 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150561+emf37@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:08:12 +0800
+Subject: [PATCH 62/68] Z5II: boot bring-up -- TOP block, dual SD hosts and SD
+ PHY blocks
+
+The Z5II body is close enough to the Z 6III to share the nikon-z63
+machine, with these firmware-visible differences:
+
+- its loader boot header carries 0xd0 at offset 0x10 (the Z 6III has 0x90);
+- the TOP block configuration extends through 0x150..0x178 and
+  0x250..0x264, so the region is 0x268 bytes;
+- its dual-SD board uses two more host bands at 0x17b00000 and
+  0x17b80000 beside the Z 6III's 0x17820000 band, so the storage model
+  is created at each slot's base with its own state;
+- SDIO register accesses past the Z 6III's 0x300 bytes fall inside the
+  same first page (for example +0xe4c); unclassified aligned words there
+  are plain storage, and the ADMA error-status read at +0x54 uses the
+  control class (no ADMA means no error);
+- four SD PHY configuration blocks at 0x1a800000, 0x1ab00000,
+  0x600000000 and 0x700000000 are plain 32-bit storage.
+
+These are declared storage choices: nothing is derived from the values
+beyond returning what the guest wrote. With them the Z5II RTOS boots
+without unmodelled accesses, its GFX runs draw programs, and the real
+ex2270 body MCU runs on the modelled Cortex-M4.
+---
+ hw/arm/nikon-z63-storage.h | 33 ++++++++++++++------
+ hw/arm/nikon-z63.c         | 63 ++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 83 insertions(+), 13 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-storage.h b/hw/arm/nikon-z63-storage.h
+index 4b799f1..44acde0 100644
+--- a/hw/arm/nikon-z63-storage.h
++++ b/hw/arm/nikon-z63-storage.h
+@@ -163,14 +163,14 @@ static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
+  * Nothing beyond those spans is mapped, so an access past them stops with
+  * its PC through the board's unmapped trap rather than being absorbed. */
+ #define Z63_SDIO_BASE       0x17820000ULL
+-#define Z63_SDIO_SIZE       0x300
++#define Z63_SDIO_SIZE       0x1000  /* Z5II touches +0xe4c in the same page */
+ #define Z63_UHS2L_BASE      0x17828000ULL
+ #define Z63_UHS2L_SIZE      0x200
+ #define Z63_SDH40_BASE      0x17828200ULL
+ #define Z63_SDH40_SIZE      0x200
+ 
+ #define Z63_SD_FILES        3
+-#define Z63_SD_MAX_WORDS    (Z63_SDIO_SIZE / 4)
++#define Z63_SD_MAX_WORDS    (0x1000 / 4)
+ 
+ /* ------------------------------------------------------------------ */
+ /* Present State (+0x24 of either standard file).                      */
+@@ -327,6 +327,8 @@ typedef enum Z63SdFileKind {
+     Z63_SD_FILE_SDIO,
+     Z63_SD_FILE_UHS2L,
+     Z63_SD_FILE_SDH40,
++    Z63_SD_FILE_PLAIN,   /* Z5II: the low band past 0x300 the Z 6III never
++                          * touches (0x4028ba74 RMWs +0xe4c with 0x700/7) */
+ } Z63SdFileKind;
+ 
+ /* Per-register policy. Everything not given a class below is Z63_SD_STOP:
+@@ -410,8 +412,11 @@ static Z63SdClass z63_sdio_class(hwaddr off)
+     case 0x03c: return Z63_SD_HC2;
+     case 0x040: return Z63_SD_CAPS_LO;
+     case 0x044: return Z63_SD_CAPS_HI;
+-    case 0x054: return Z63_SD_STRAP;  /* ADMA Error Status, read at
+-                                       * 0x40299C34, never written         */
++    case 0x054: return Z63_SD_CTRL;   /* ADMA Error Status, read at
++                                       * 0x40299C34 and (Z5II) 0x4028bd5c,
++                                       * never written. The model performs
++                                       * no ADMA, so the stored 0 -- no
++                                       * error -- is the truthful answer.  */
+     case 0x0fc: return Z63_SD_VERSION;
+     case 0x100: return Z63_SD_CTRL;   /* vendor (F_SDH30_AHB_CONFIG's
+                                        * offset): sub_402925BC clears bit 6
+@@ -455,7 +460,14 @@ static Z63SdClass z63_sdio_class(hwaddr off)
+          * no meaning is claimed for the nibble.                           */
+         return Z63_SD_CTRL;
+     case 0x250: return Z63_SD_WO;     /* vendor = 0x00003200, 0x4028D608   */
+-    default:    return Z63_SD_STOP;
++    default:
++        /* Z5II: its driver also RMWs vendor/preset words the Z 6III never
++         * touched (+0x58 at 0x4028bb08, +0xe4c at 0x4028ba74). Plain
++         * storage for the unclassified aligned words of the first page. */
++        if (off >= 0x40 && off < 0x1000 && (off & 3) == 0) {
++            return Z63_SD_CTRL;
++        }
++        return Z63_SD_STOP;
+     }
+ }
+ 
+@@ -535,6 +547,7 @@ static Z63SdClass z63_sd_class(const Z63SdFile *f, hwaddr off)
+     case Z63_SD_FILE_SDIO:  return z63_sdio_class(off);
+     case Z63_SD_FILE_UHS2L: return z63_uhs2l_class(off);
+     case Z63_SD_FILE_SDH40: return z63_sdh40_class(off);
++    case Z63_SD_FILE_PLAIN: return Z63_SD_CTRL;   /* round-trip storage */
+     default:                return Z63_SD_STOP;
+     }
+ }
+@@ -792,20 +805,20 @@ static void z63_storage_reset(Z63StorageState *s)
+ }
+ 
+ static void z63_create_storage(Z63StorageState *s, Object *owner,
+-                               MemoryRegion *sysmem)
++                               MemoryRegion *sysmem, hwaddr slot_base)
+ {
+-    static const struct {
++    const struct {
+         const char *name;
+         const char *rname;
+         hwaddr base;
+         uint32_t size;
+         Z63SdFileKind kind;
+     } files[Z63_SD_FILES] = {
+-        { "SDIO",  "z63-sdio",       Z63_SDIO_BASE,  Z63_SDIO_SIZE,
++        { "SDIO",  "z63-sdio",       slot_base + (Z63_SDIO_BASE  - Z63_SDIO_BASE), Z63_SDIO_SIZE,
+           Z63_SD_FILE_SDIO },
+-        { "UHS2L", "z63-uhs2-lower", Z63_UHS2L_BASE, Z63_UHS2L_SIZE,
++        { "UHS2L", "z63-uhs2-lower", slot_base + (Z63_UHS2L_BASE - Z63_SDIO_BASE), Z63_UHS2L_SIZE,
+           Z63_SD_FILE_UHS2L },
+-        { "SDH40", "z63-uhs2-sdh40", Z63_SDH40_BASE, Z63_SDH40_SIZE,
++        { "SDH40", "z63-uhs2-sdh40", slot_base + (Z63_SDH40_BASE - Z63_SDIO_BASE), Z63_SDH40_SIZE,
+           Z63_SD_FILE_SDH40 },
+     };
+ 
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 2179453..ffbbeff 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -451,7 +451,7 @@ static const hwaddr z63_dspmem_more[] = {
+ 
+ /* TOP block: identity word at offset 0, configuration words above it. */
+ #define Z63_TOP_BASE        0x0D150000ULL
+-#define Z63_TOP_SIZE        0x250
++#define Z63_TOP_SIZE        0x268
+ 
+ /* Clock/power configuration bank (CGN in the Linux DTB). */
+ #define Z63_CGN_BASE        0x0D152000ULL
+@@ -802,6 +802,8 @@ typedef struct NikonZ63State {
+     uint32_t upk[Z63_UPK_SIZE / 4];
+ 
+     Z63StorageState storage;   /* SD host band, 0x17820000 */
++    Z63StorageState storage_b; /* Z5II slot, 0x17b00000 */
++    Z63StorageState storage_c; /* Z5II slot, 0x17b80000 */
+     Z63Display display;
+     Z63Scanout scanout;
+     MemoryRegion work_sram;
+@@ -881,7 +883,7 @@ typedef struct NikonZ63State {
+ static const uint8_t z63_boot_header[0x40] = {
+     0x51, 0xa1, 0x00, 0x04, 0x00, 0x00, 0x20, 0x08,
+     0x00, 0x00, 0x20, 0x08, 0x00, 0x00, 0x00, 0x00,
+-    0x90, 0x4a, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
++    0xd0, 0x4a, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+     0x00, 0x00, 0x16, 0x40, 0x00, 0x00, 0x00, 0x00,
+     0x00, 0x00, 0x16, 0x40, 0x00, 0x00, 0x00, 0x00,
+     0x00, 0x00, 0x16, 0x40, 0x00, 0x00, 0x00, 0x00,
+@@ -2362,10 +2364,15 @@ static bool z63_top_is_config(hwaddr addr)
+     switch (addr) {
+     case 0x004: /* mode selector written with 8 by the TOP init loop */
+     case 0x008: /* 3-bit selector written by 0x40c2eb6c */
++    case 0x150: case 0x154: case 0x158: case 0x15c: /* Z5II zeroes these */
++    case 0x160: case 0x164: case 0x168: case 0x16c:
++    case 0x170: case 0x174: case 0x178:
+     case 0x180: case 0x184: case 0x188: /* pin/display clock setup */
+     case 0x208: case 0x20c: case 0x210: case 0x214:
+     case 0x21c: case 0x220: case 0x224:
+     case 0x234: case 0x23c: case 0x240: case 0x248:
++    case 0x250: case 0x254: case 0x258: case 0x25c:
++    case 0x260: case 0x264: /* Z5II TOP init RMWs this far too */
+         return true;
+     default:
+         return false;
+@@ -2407,6 +2414,33 @@ static void z63_top_write(void *opaque, hwaddr addr, uint64_t value,
+     s->top_words[addr / 4] = value;
+ }
+ 
++/* Z5II SD PHY config blocks: plain 32-bit storage, nothing derived. */
++static uint64_t z63_z5ii_plain_read(void *opaque, hwaddr off, unsigned size)
++{
++    uint32_t *regs = opaque;
++    if (size != 4 || (off & 3) || off >= 0x400000) {
++        return 0;
++    }
++    return regs[off / 4];
++}
++
++static void z63_z5ii_plain_write(void *opaque, hwaddr off, uint64_t v,
++                                 unsigned size)
++{
++    uint32_t *regs = opaque;
++    if (size != 4 || (off & 3) || off >= 0x400000) {
++        return;
++    }
++    regs[off / 4] = (uint32_t)v;
++}
++
++static const MemoryRegionOps z63_z5ii_plain_ops = {
++    .read = z63_z5ii_plain_read,
++    .write = z63_z5ii_plain_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
+ static const MemoryRegionOps z63_top_ops = {
+     .read = z63_top_read,
+     .write = z63_top_write,
+@@ -4873,8 +4907,31 @@ static void z63_init(MachineState *machine)
+     QEMU_BUILD_BUG_ON(ARRAY_SIZE(z63_dspipc) != ARRAY_SIZE(s->dsp1c80));
+     z63_dspipc_init(OBJECT(machine), sysmem, s->gic, s->dsp1c80);
+ 
++    /* Z5II: per-slot PHY/config blocks the Z 6III firmware never touches.
++     * 0x4028be74..b0 selects 0x1a800000 / 0x600000000 / 0x700000000 by
++     * channel, writes 1 to +0x8bc and RMWs +0x4 and +0x78. Plain storage. */
++    {
++        static const hwaddr z5ii_phy_bases[] = {
++            0x1a800000ULL, 0x1ab00000ULL, 0x600000000ULL, 0x700000000ULL,
++        };
++        for (size_t i = 0; i < ARRAY_SIZE(z5ii_phy_bases); i++) {
++            MemoryRegion *mr = g_new(MemoryRegion, 1);
++            uint32_t *regs = g_new0(uint32_t, 0x400000 / 4);
++            memory_region_init_io(mr, OBJECT(machine), &z63_z5ii_plain_ops,
++                                  regs, "z5ii-sdphy", 0x400000);
++            memory_region_add_subregion(sysmem, z5ii_phy_bases[i], mr);
++        }
++    }
++
+     s->storage.caps_stub = s->storage_caps_stub;
+-    z63_create_storage(&s->storage, OBJECT(machine), sysmem);
++    z63_create_storage(&s->storage, OBJECT(machine), sysmem, Z63_SDIO_BASE);
++    /* Z5II: the dual-SD board addresses two further host bands the Z 6III
++     * never touches (0x4028ba4c selects 0x17b00000 for channels 0/1/4/5
++     * and 0x17b80000 for the rest). Same model, own state. */
++    s->storage_b.caps_stub = s->storage_caps_stub;
++    z63_create_storage(&s->storage_b, OBJECT(machine), sysmem, 0x17b00000);
++    s->storage_c.caps_stub = s->storage_caps_stub;
++    z63_create_storage(&s->storage_c, OBJECT(machine), sysmem, 0x17b80000);
+     z63_wlsd_init(OBJECT(machine), sysmem, s->gic, &s->wlsd_vendor);
+     z63_regwindow_init(OBJECT(machine), sysmem, &s->dev199,
+                        "ISP-APB-DEV-0x199", Z63_DEV199_BASE, Z63_DEV199_SIZE,
+-- 
+2.53.0
+

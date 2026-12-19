@@ -1,0 +1,329 @@
+# qemu-nikon-z5ii
+
+Patches for QEMU 10.2.4 that add `nikon-z63`, the EXPEED 7 machine from the
+Z 6III project, brought up for a Nikon Z5II's own firmware. The Z5II's RTOS
+runs on three Cortex-A53 cores, Linux on the fourth, and the real ex2270 body
+MCU firmware runs beside them on a modelled Cortex-M4. The camera boots to its
+GUI, displays the shooting menus at 1280x960, and takes deterministic button
+taps injected by `z5ii-tools/z5ii_qemu_ui.py`.
+
+The repository contains no firmware and no data from a camera.
+
+```
+patches/     69 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+z5ii-tools/  the scripts this README uses, as the patches add them
+SHA256SUMS   the firmware files the machine was brought up against
+COPYING      GNU General Public License version 2
+```
+
+Patches 0001-0061 are the shared `nikon-z63` machine and its device models
+from the Z 6III project. Patches 0062-0069 are the Z5II bring-up, display,
+hand-off, live-view-state, tool and SNOR write-back patches. The commands below run from the
+patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
+scripts also run from this repository's copy when `Z5II_FW` and
+`Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
+
+## What works
+
+- **Boot.** The Z5II RTOS starts on CPUs 0-2 and runs without unmodelled
+  accesses. The real `ex2270` body MCU image runs on the fifth CPU.
+- **Linux hand-off.** The RTOS copies the LI members (kernel, device tree,
+  initramfs) out of the SNOR_USER window, then hands CPU3 to Linux 4.14.313.
+  Before the hand-off QEMU patches the RTOS-loaded device tree with the
+  initramfs range and removes the UART's `console` property, giving the
+  firmware's own exception reporter and a BusyBox shell on UART0.
+- **NAND provisioning.** `z5ii-tools/nand_provision.py` writes the LI NISI
+  container into ANAND volume 0 with the firmware's own write routine
+  `0x411590ec`, then lets the loader read it back.
+- **Display.** Display unit 1 output 1 drives a 1280x960 scanout. The 2D GFX
+  engine renders the menu canvas and layer 0 is composed through YYUV+A with
+  alpha. `scanout-dump=` writes the frame as a PPM about once a second.
+- **Menus and keys.** With the liveview-ready shim below, the firmware's own
+  APPLV MENU path opens the PHOTO SHOOTING MENU from a synthetic MENU key.
+  The reachable tabs (photo shooting, video recording, custom settings,
+  playback, setup and network) and their submenus render and respond.
+  On the tested boot, `center` opens a submenu and `ok` toggles the Focus
+  point checkbox in Playback display options and selects Slot 2 in the
+  Dual-format recording PB slot list.
+- **Touch routing.** The Z5II firmware's touch probes on I2C bank 3
+  (addresses `0x38` and `0x48`) are routed to the shared touch model.
+- **SNOR_USER write-back.** Erases and page programs issued through the
+  serial-NOR controller are now written back to the `snor-user=` image
+  file at the same offset (`snor-user-save=on`, the default). The
+  firmware stores its settings journal and power-down RAM dump in
+  SNOR_USER, so those writes no longer vanish when QEMU exits. Use a copy
+  of the image for each run, as with `nand=`; set `snor-user-save=off` to
+  keep the input read-only.
+- **Declared liveview-ready state.** `-machine liveview-ready=on` (the
+  default) writes the five APPLV readiness words once when the Linux shell
+  banner reaches UART0. With it, MENU runs the firmware's own transition
+  path without GDB state pokes. Set `liveview-ready=off` to see the
+  unmodified register-level boot, where MENU does nothing. Setting `0x208C`
+  (storage `0xA03EB4D0C`) is already cleared to zero by the firmware's own
+  settings initialisation on this boot, so the shim does not write it.
+
+### What does not work yet
+
+- **No real sensor or live-view pipeline.** The `liveview-ready` state is a
+  declared stand-in for what the sensor capture path produces. The Z 9-style
+  capture path (`z9-capture=on`) now gets past the Z5II sensor version check
+  once record 0x63's `+0x117014` field is patched (see
+  `snor_user_sensor_version.py`): the "Error. Turn camera off and then on
+  again." dialog is gone and the 0x150c capture path starts. The zero-filled
+  sensor record still does not produce live frames or set the live-view-ready
+  state, so the shim remains required.
+- **Still capture, playback, movie recording, card storage, USB, lens and
+  Wi-Fi/Bluetooth** are not brought up or validated on the Z5II. The shared
+  Z 6III models for those paths are in the tree but have not been adapted
+  to this body.
+- **The real MCU button path** has not been validated. Button input in this
+  repository is the synthetic MCU family2 route2 frame injection used by
+  `z5ii_qemu_ui.py`.
+- **SNOR_USER is synthetic.** The real factory parameter partition has not
+  been read from a body. `snor_user_build.py` builds the bring-up image from
+  the firmware components, `snor_user_param_fix.py` zeroes two object-34 loop
+  counts, and `snor_user_sensor_version.py` sets the Z5II sensor version
+  field at record 0x63 `+0x117014` to `11 00`; these are diagnostic inputs,
+  not recovered calibration or per-unit data.
+- **Setting 0x208C** is a settings-manager item, not a raw live-view flag:
+  it lives in settings group 0x20 (item 0x8C), has type 9 (u32), size 4,
+  storage pointer `0xA03EB4D0C` and default value 0. The generic getter
+  `sub_4E9FBDC` (with wrappers `sub_4E9D324` and `sub_42AEDBC`) reads it,
+  and several hundred menu/UI predicates query it; no writes to its
+  storage were observed during boot or the tested menu path, and the
+  `liveview-ready` shim does not write it. What menu item or state it
+  ultimately represents is still not recovered.
+- **Settings persistence through a menu edit is only half fixed.** The
+  SNOR write-back now persists what the firmware actually writes: the
+  firmware's settings-save path erases/programs the settings journal and
+  RAM dump, and the changed `snor-user` image retains those bytes across
+  restarts (verified with the firmware settings-save path: the image hash
+  changes after the journal erase/program sequence). However, a menu
+  change made in the current session (tested with the Dual-format PB slot
+  setting) did not itself reach that save path before exit, because the
+  firmware saves the journal on its power-down/standby path, which the
+  incomplete live-view pipeline does not currently reach reliably.
+
+The machine follows one rule: an access that no model claims stops the VM and
+prints the PC. It never returns an invented value. `-action shutdown=pause`
+turns that stop into a pause, which keeps the last frame and QMP available.
+
+## Build
+
+```sh
+git clone --depth 1 --branch v10.2.4 https://gitlab.com/qemu-project/qemu.git qemu-z5ii
+cd qemu-z5ii
+git switch -c nikon-z5ii
+git am /path/to/z5ii-qemu/patches/*.patch
+./configure --target-list=aarch64-softmmu --enable-plugins --disable-pvg --disable-docs --disable-werror
+ninja -C build qemu-system-aarch64
+```
+
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. Applying the 69-patch series
+gives tree `ea796fd4`, which builds from scratch with the commands above.
+
+`--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
+the SDK no longer has `PGTask_t` (macOS 27); the machine does not use that
+device. The shared tree needs glib, pixman, libfdt (dtc), libjpeg
+(jpeg-turbo), and x264/x265 for the inherited Wave5 encoder model. On macOS:
+`brew install glib pixman jpeg-turbo dtc x264 x265 meson ninja pkg-config`.
+
+## Firmware
+
+The machine was brought up against the Z5II firmware files below. They are
+not included. Check yours against the hashes; the same list is in
+`SHA256SUMS`, so `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS`)
+works in the folder that holds them:
+
+```
+d6280b2678ec68883189520ebfb24e03f1371a5b44303c015d9ae5a5d556c44c  eg2270_0120i0.bi
+59be11e23d53025c3fb1e5c6471b09911894effa061313aaa06627ed89f350ae  li2270_0120i0.bi
+f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.bi
+171f180a5eec1be3176b63d78c4d05dee2f3f0d82d2ddc7d60e78e75c05c02be  ex2270_010000.bi
+7adff76278e0a0f1fc1489b348255b1cae41f963407119cb1e427b17c2f606df  LOADER
+809515c1a28b339b284c751663190135dcb6df778345f581a5f7c9c6ea8c054e  _tpj01_0210.bin
+```
+
+| file | what it is | how the machine takes it |
+| --- | --- | --- |
+| `eg2270_0120i0.bi` | the EXPEED's RTOS image | `-bios` |
+| `li2270_0120i0.bi` | the Linux component (kernel, two device trees, initramfs) | `li-image=`, NAND provisioning, and `snor_user_build.py` |
+| `vr2270_010000.bi` | the remaining component of the set | `snor_user_build.py` |
+| `ex2270_010000.bi` | the body MCU's flash image | `mcu-image=` |
+| `LOADER` | the 0x160000-byte loader band below the image | `loader=` |
+| `_tpj01_0210.bin` | the firmware set's `tpj` component | `snor_user_build.py` |
+
+### Inputs you make
+
+- **Synthetic SNOR_USER** (`snor-user=`). The Z5II RTOS reads the Linux
+  members from this 0x2680000-byte window. Build the bring-up image from your
+  firmware files, clear the object-34 loop counts, and set the Z5II sensor
+  version field:
+
+  ```sh
+  python3 z5ii-tools/snor_user_build.py --li li2270_0120i0.bi \
+      --tpj _tpj01_0210.bin --vr vr2270_010000.bi --out snor_user_raw.bin
+  # snor_user_raw.bin sha256: c713102775d642963021c9db210711827b9d1f40f1a2b831bf137b528923111f
+  python3 z5ii-tools/snor_user_param_fix.py snor_user_raw.bin snor_user_tmp.bin
+  # snor_user_tmp.bin sha256: 62e4cd9e190740addf8b4d2f5afe455df6c2fff5707d02218579954208433181
+  python3 z5ii-tools/snor_user_sensor_version.py snor_user_tmp.bin snor_user.bin
+  # snor_user.bin     sha256: 35cea8fb3bb420b40704752fac705e04d37cabc0467a5c050d7c1bbeddb54b36
+  ```
+
+  The builder lays out the ENDM subpartition sentinels, `_tpj01_0210.bin` at
+  0x462e0000, `vr` at 0x46300000, the kernel at 0x46400000, the selected
+  device tree at 0x469e0000 and the initramfs at 0x46a00000. The parameter
+  fix zeroes 12 bytes at `0x462edb2c..0x462edb37`; without it the RTOS's
+  config builder treats `0xffffffff` as a loop count and wipes DRAM. The
+  sensor version fix writes `11 00` at record 0x63 `+0x117014`, matching the
+  Z5II check at runtime `0x41146D70` (the Z 6III `+0x117ab4` field is not
+  read by this firmware) and clearing the capture-path error dialog. A real
+  per-unit SNOR_USER dump from a camera would replace the synthetic image.
+  Give each run its own copy: with `snor-user-save=on` (default) the
+  firmware's settings-journal writes are written back to this file.
+
+- **NAND image** (`nand=`). The firmware writes the LI container into ANAND
+  volume 0 with its own code:
+
+  ```sh
+  FW=/path/to/z5ii-fw
+  python3 z5ii-tools/nand_provision.py --qemu build/qemu-system-aarch64 \
+      --eg "$FW/eg2270_0120i0.bi" --loader "$FW/LOADER" \
+      --mcu-image "$FW/ex2270_010000.bi" --snor-user "$FW/snor_user.bin" \
+      --li "$FW/li2270_0120i0.bi" --nand "$FW/nand.img"
+  ```
+
+  The firmware writes to the NAND while it runs, so give each run a copy.
+  The script records the hashes and units written in `nand.img.json`.
+
+## Run
+
+```sh
+FW=/path/to/z5ii-fw
+cp "$FW/nand.img" "$FW/run-nand.img"
+build/qemu-system-aarch64 -name z5ii \
+  -machine "nikon-z63,loader=$FW/LOADER,mcu-image=$FW/ex2270_010000.bi,li-image=$FW/li2270_0120i0.bi,cpu3-entry=0xa07800000,snor-user=$FW/snor_user.bin,nand=$FW/run-nand.img,mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7,scanout-dump=frame.ppm" \
+  -cpu cortex-a53 -smp 4,maxcpus=5 -bios "$FW/eg2270_0120i0.bi" \
+  -serial file:serial.log -display none
+```
+
+- `-smp 4,maxcpus=5` is required with `mcu-image=`, because the M4 is the
+  fifth CPU.
+- The serial log carries the RTOS exception reporter and the Linux boot log,
+  ending at the BusyBox shell banner. `liveview-ready` fires once on that
+  banner, after the GUI has settled.
+- `scanout-dump=` writes the screen as a PPM about once a second.
+- Add `,liveview-ready=off` to the machine options to disable the declared
+  ready-state shim.
+- SNOR_USER write-back is on by default (`snor-user-save=on`); add
+  `,snor-user-save=off` to keep the `snor-user=` image unchanged.
+- `qemu-system-aarch64 -machine nikon-z63,help` lists every machine option
+  and its description.
+
+### Driving the camera
+
+`z5ii-tools/z5ii_qemu_ui.py` boots the machine, waits for the Linux shell
+banner, optionally runs the firmware's own APPLV MENU path, and taps keys
+through the firmware's MCU family2 route2 handler `0x40ff69c8`. Each tap is
+deterministic: it holds the synthetic key until one of the firmware's key
+decode calls runs (APPLV's key read and every caller of the shared app key
+read `sub_42A8108`, covering APPMENU and the other app/dialog screens), waits
+for the same thread to return to idle, then releases it.
+
+```sh
+cd qemu-z5ii
+Z5II_FW="$FW" Z5II_UI_NATURAL=1 Z5II_UI_SEQ=menu \
+    python3 z5ii-tools/z5ii_qemu_ui.py
+```
+
+The screenshots are written as `<Z5II_UI_OUT>_00_base.ppm` and
+`<Z5II_UI_OUT>_NN_<key>.ppm` (and `.png` when Pillow is installed). Without
+`Z5II_UI_NATURAL=1` the tool opens the menu by calling the firmware's own
+`SCRTRANS` and app-switch routines through GDB instead.
+
+Environment variables:
+
+- `Z5II_FW` — firmware folder; defaults to `../z5ii-fw` beside the patched
+  QEMU tree.
+- `Z5II_UI_QEMU` — QEMU binary; defaults to
+  `<patched tree>/build/qemu-system-aarch64`.
+- `Z5II_UI_GDB` — GDB binary; defaults to `gdb-multiarch`.
+- `Z5II_UI_SNOR` / `Z5II_UI_NAND` — image names relative to `Z5II_FW`
+  (defaults `snor_user.bin` and `nand.img`).
+- `Z5II_UI_SEQ` — comma-separated keys: `left`, `right`, `up`, `down`,
+  `center` (submenu/enter), `ok` (confirm/toggle), `menu`, `i`.
+- `Z5II_UI_OUT` — output prefix (default `/tmp/z5ui`).
+- `Z5II_UI_PORT` — GDB stub TCP port (default `12449`).
+- `Z5II_UI_MACHINE_EXTRA` — text appended to the `-machine` argument.
+- `Z5II_UI_DEBUG=1` — show GDB output.
+
+Run from this repository's copy by setting `Z5II_FW` and `Z5II_UI_QEMU` to
+the firmware folder and patched-tree binary.
+
+## Inside the patches
+
+- `hw/arm/nikon-z63.c` is the board; every other device model is a header
+  next to it: `nikon-z63-*.h` (MCU link, STM32, display, GFX, NAND, NOR,
+  I2C, touch, storage, ...). The machine name and the shared device models
+  keep the `z63`/`nikon-z63` names from the Z 6III tree.
+- Z5II patch `0062` handles the boot-header ID byte, the extended TOP block,
+  the two extra SD host bands at `0x17b00000`/`0x17b80000`, the SDIO first
+  page and the four SD PHY configuration blocks.
+- Patch `0063` adds the SNOR_USER Linux hand-off placement and the I2C bank 3
+  touch routing. Patch `0064` patches the RTOS-loaded device tree before the
+  CPU3 hand-off. Patch `0065` attaches the capture-sync stand-in to the real
+  body MCU.
+- Patch `0066` gives display unit 1 output 1 its own `DISP_1B` interrupt
+  line and `+0x1280` command word. Patch `0067` adds the `liveview-ready`
+  machine property and its one-shot UART-banner hook (five values; setting
+  `0x208C` is left to the firmware's own zero initialisation).
+- Patch `0068` adds `z5ii-tools/`, including `snor_user_sensor_version.py`
+  for record 0x63 `+0x117014`.
+- Patch `0069` adds the `snor-user-save` property and writes completed NOR
+  erase/program ranges back to the SNOR_USER image file, so the firmware's
+  settings journal and power-down RAM dump survive QEMU exit.
+- Commit messages carry the firmware addresses behind each modelled
+  behaviour. Anything asserted that hardware could contradict is marked
+  `DECLARED` in the source.
+
+| patch | subject |
+| --- | --- |
+| 0001-0061 | shared `nikon-z63` (Z 6III) machine, devices and tools |
+| 0062 | Z5II: boot bring-up -- TOP block, dual SD hosts and SD PHY blocks |
+| 0063 | Z5II: Linux hand-off from SNOR_USER; touch on I2C bank 3 |
+| 0064 | Z5II: patch the RTOS-loaded device tree before CPU3 hand-off |
+| 0065 | Z5II: capture-sync stand-in with the real body MCU |
+| 0066 | Z5II: display unit 1 output 1 has its own interrupt and command word |
+| 0067 | Z5II: declared liveview-ready state for the APPLV MENU path |
+| 0068 | Z5II tools: UI driver, input provisioning and sensor version fix |
+| 0069 | Z5II: write SNOR_USER settings journal changes back to the image file |
+
+## Acknowledgements
+
+This machine builds on several open-source projects and their contributors:
+
+- **QEMU** (<https://gitlab.com/qemu-project/qemu>) and its contributors, for
+  the emulator and the v10.2.4 release this patch series is based on.
+- **WonderLantern** for **z63-qemu**
+  (<https://github.com/WonderLantern/z63-qemu>), whose shared `nikon-z63`
+  machine and device models form the base of patches 0001-0061, and for
+  **z9-qemu** and **zr-qemu** (<https://github.com/WonderLantern/zr-qemu>),
+  whose capture and recording models are carried in the shared tree.
+- **LibRaw** (<https://github.com/LibRaw/LibRaw>), whose Nikon RAW format
+  notes informed the inherited decoder model.
+- The earlier Z5II reverse-engineering and bring-up notes that supplied the
+  firmware address map and the starting versions of the Z5II tools.
+
+Thanks to them for the compute.   
+
+- **FlintyLemming** for DeepSeek compute support.
+- **exusiai-arc** for GLM compute support.
+
+## License
+
+The patches and tools contributed to this repository are licensed under the
+GNU General Public License, version 2 or (at your option) any later version
+(GPL-2.0-or-later). The shared Z 6III base patches retain their original
+authorship and notices. QEMU itself retains its upstream licensing; see
+`COPYING` and the license notices in its source files. No camera firmware is
+licensed or distributed here.

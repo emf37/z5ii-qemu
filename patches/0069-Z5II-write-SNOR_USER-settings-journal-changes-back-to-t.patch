@@ -1,0 +1,151 @@
+From 9ca5be080acd0813158dcb4321c115af81dd8991 Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Sat, 19 Dec 2026 18:37:37 +0800
+Subject: [PATCH 69/69] Z5II: write SNOR_USER settings journal changes back to
+ the image file
+
+The firmware stores its settings journal and power-down RAM dump by erasing and programming the SNOR_USER part of the serial NOR. The NOR model kept those mutations in memory only, so a settings save vanished when QEMU exited and every boot restarted from the original image. Add a snor-user-save= machine property (default on) that writes every completed erase/program range back to the snor-user image at the same offset; set snor-user-save=off to keep the input read-only. Verified with the firmware settings-save path: the image hash changes after the journal erase/program sequence.
+---
+ hw/arm/nikon-z63-nor.h | 34 ++++++++++++++++++++++++++++++++++
+ hw/arm/nikon-z63.c     | 24 ++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+
+diff --git a/hw/arm/nikon-z63-nor.h b/hw/arm/nikon-z63-nor.h
+index bd0ecd2..6ccee6f 100644
+--- a/hw/arm/nikon-z63-nor.h
++++ b/hw/arm/nikon-z63-nor.h
+@@ -61,6 +61,8 @@ typedef struct Z63Nor {
+     /* The writable part of the flash: SNOR_USER's body. */
+     uint8_t **media;
+     uint32_t media_offset, media_size;
++    const char *media_path;      /* SNOR_USER image to write back, or NULL */
++    FILE *media_file;
+     bool wel, busy, program_active;
+     uint32_t flags, response, command, cmd_address;
+     uint32_t offset, length, received, erase_length;
+@@ -116,6 +118,35 @@ static uint8_t *z63_nor_media(Z63Nor *n, uint32_t offset, uint32_t len,
+     return *n->media + (offset - n->media_offset);
+ }
+ 
++/* Write the just-changed SNOR_USER range back to the image file.  The
++ * firmware stores its settings journal and RAM dump here; without this the
++ * mutations live only in *n->media and vanish when QEMU exits. */
++static void z63_nor_media_save(Z63Nor *n, uint32_t offset, uint32_t len)
++{
++    if (!n->media_path || !*n->media || !len ||
++        offset < n->media_offset ||
++        offset + (uint64_t)len > n->media_offset + n->media_size) {
++        return;
++    }
++    if (!n->media_file) {
++        n->media_file = fopen(n->media_path, "r+b");
++        if (!n->media_file) {
++            error_report("Z63_NOR: cannot open '%s' for write-back: %s",
++                         n->media_path, strerror(errno));
++            n->media_path = NULL;
++            return;
++        }
++    }
++    long file_off = (long)(offset - n->media_offset);
++    if (fseek(n->media_file, file_off, SEEK_SET) ||
++        fwrite(*n->media + (offset - n->media_offset), 1, len,
++               n->media_file) != len || fflush(n->media_file)) {
++        error_report("Z63_NOR: write-back of flash +0x%x (%u bytes) to '%s' "
++                     "failed", offset, len, n->media_path);
++        n->media_path = NULL;
++    }
++}
++
+ static void z63_nor_log(Z63Nor *n, const char *what)
+ {
+     if (n->logged++ < Z63_NOR_LOG) {
+@@ -136,6 +167,7 @@ static void z63_nor_media_complete(void *opaque)
+         m = z63_nor_media(n, n->offset, n->erase_length, "erase");
+         if (m) {
+             memset(m, 0xff, n->erase_length);
++            z63_nor_media_save(n, n->offset, n->erase_length);
+         }
+         n->erases++;
+         z63_nor_log(n, "erased");
+@@ -146,6 +178,7 @@ static void z63_nor_media_complete(void *opaque)
+             for (unsigned i = 0; i < n->length; i++) {
+                 m[i] &= n->program[i];
+             }
++            z63_nor_media_save(n, n->offset, n->length);
+         }
+         n->programs++;
+         if (n->programs == 1 || !(n->programs % 256)) {
+@@ -316,6 +349,7 @@ static void z63_nor_init(Object *owner, MemoryRegion *sysmem, Z63Nor *n,
+     n->media = media;
+     n->media_offset = media_offset;
+     n->media_size = media_size;
++    n->media_file = NULL;
+     n->flags = 0x80;
+     n->cmd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, z63_nor_command_complete,
+                                 n);
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 54735f0..5ef93a2 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -807,6 +807,7 @@ typedef struct NikonZ63State {
+     Z63Display display;
+     Z63Scanout scanout;
+     bool liveview_ready_shim;   /* declared live-view status shim */
++    bool snor_user_save;        /* write SNOR_USER mutations back to file */
+     bool liveview_ready_applied;
+     char liveview_ready_uart[24];
+     unsigned liveview_ready_uart_len;
+@@ -4890,6 +4891,9 @@ static void z63_init(MachineState *machine)
+     /* The controller that erases and programs it (nikon-z63-nor.h). */
+     z63_nor_init(OBJECT(machine), sysmem, &s->nor, &s->snor_data,
+                  Z63_SNOR_USER_BASE - Z63_NOR_FLASH_VA, Z63_SNOR_USER_SIZE);
++    if (s->snor_user_save && s->snor_user_file) {
++        s->nor.media_path = s->snor_user_file;
++    }
+ 
+     /* A small scratch page around the boot header in case the boot ROM
+      * re-reads it from an SRAM alias; harmless if never touched. */
+@@ -5641,6 +5645,7 @@ static void z63_machine_instance_init(Object *obj)
+     s->li_wait_ipc = true;     /* the RTOS boots first on the body */
+     s->noc_windows = true;     /* the loader's windows; nikon-z63-noc.h */
+     s->liveview_ready_shim = true; /* declared live-view status shim */
++    s->snor_user_save = true;      /* settings journal write-back */
+     s->mcu_peer = true;        /* nikon-z63-mcu.h */
+     /* The handshake wiring the two firmwares' own tables name (see
+      * Z63McuWire, and analysis/emulation/00-what-must-be-modeled.md 13):
+@@ -5819,6 +5824,17 @@ static void z63_prop_set_snor_user(Object *obj, const char *value,
+     s->snor_user_file = g_strdup(value);
+ }
+ 
++static bool z63_prop_get_snor_user_save(Object *obj, Error **errp)
++{
++    return NIKON_Z63(obj)->snor_user_save;
++}
++
++static void z63_prop_set_snor_user_save(Object *obj, bool value,
++                                        Error **errp)
++{
++    NIKON_Z63(obj)->snor_user_save = value;
++}
++
+ static bool z63_prop_get_liveview_ready(Object *obj, Error **errp)
+ {
+     return NIKON_Z63(obj)->liveview_ready_shim;
+@@ -6513,6 +6529,14 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+         "the factory, not this body's, which the firmware's store treats as "
+         "holding nothing yet. nikon-z63-nand.h has the layout and what is a "
+         "declared choice.");
++    object_class_property_add_bool(oc, "snor-user-save",
++                                   z63_prop_get_snor_user_save,
++                                   z63_prop_set_snor_user_save);
++    object_class_property_set_description(oc, "snor-user-save",
++        "Write SNOR_USER erase/program mutations back to the snor-user file. "
++        "On by default, so the firmware's settings journal and RAM dump "
++        "survive QEMU exit; give each run a copy, as with nand=. Set off "
++        "to keep the input image read-only.");
+     object_class_property_add_bool(oc, "liveview-ready",
+                                    z63_prop_get_liveview_ready,
+                                    z63_prop_set_liveview_ready);
+-- 
+2.53.0
+

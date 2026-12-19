@@ -1,0 +1,62 @@
+From 90f914129796be8ace48b1c0a6a483f67c4a4134 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150561+emf37@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:08:12 +0800
+Subject: [PATCH 63/68] Z5II: Linux hand-off from SNOR_USER; touch on I2C bank
+ 3
+
+The Z5II RTOS does not use the Z 6III's fixed DRAM placement for Linux:
+it reads the expanded NISI members out of the SNOR_USER window itself
+(kernel reads at 0x46400000 and the following member slots). When those
+reads fail, its loader fills the whole Linux window with 0xff and CPU3
+faults on its first instruction. Place the LI kernel at the SNOR slot
+0x46400000 as the QEMU-side stand-in, matching the member layout the
+Z5II block reader expects.
+
+Its touch panel is probed on I2C bank 3 at addresses 0x38 and 0x48,
+where the Z 6III firmware probes bank 0 at 0x55. Route those probes to
+the shared touch model as well.
+---
+ hw/arm/nikon-z63.c | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index ffbbeff..57362c4 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -2247,8 +2247,12 @@ static bool z63_bus_start(void *opaque, unsigned bank, uint16_t address,
+ {
+     NikonZ63State *s = opaque;
+ 
+-    s->i2c_to_touch[bank] = bank == Z63_TOUCH_BANK &&
+-                            address == Z63_TOUCH_ADDRESS;
++    s->i2c_to_touch[bank] = (bank == Z63_TOUCH_BANK &&
++                             address == Z63_TOUCH_ADDRESS) ||
++                            /* Z5II: its firmware probes bank 3 at 0x38 and
++                             * 0x48 for the touch panel where the Z 6III had
++                             * it on bank 0 at 0x55. */
++                            (bank == 3 && (address == 0x38 || address == 0x48));
+     if (s->i2c_to_touch[bank]) {
+         return z63_touch_start(&s->touch, receive);
+     }
+@@ -3779,6 +3783,18 @@ static void z63_load_li(NikonZ63State *s)
+                            Z63_LI_INITRD_ADDR);
+         rom_add_blob_fixed("z63-li-dtb", buf, fdt_totalsize(buf),
+                            Z63_LI_DTB_ADDR);
++        /* Z5II: its RTOS copies the Linux members out of the serial-NOR
++         * window itself (the eg partition table at 0x44d46790 puts that
++         * partition at 0x45980000).  Without the container at its NOR
++         * home the copy fills the DRAM window with 0xff and CPU3 faults
++         * on the first kernel instruction.  Place the raw container
++         * there as well; the DRAM placement above stays as the stand-in
++         * for what that copy produces. */
++        /* The Z5II block layer reads the kernel itself from
++         * SNOR_USER + 0xa80000 (the logged copy read of 0x46400000):
++         * the update flow expands the container into member slots. */
++        rom_add_blob_fixed("z5ii-li-kernel-snor", kernel, kernel_len,
++                           0x46400000);
+ 
+         s->li_kernel_addr = Z63_LI_KERNEL_ADDR;
+         s->li_dtb_addr = Z63_LI_DTB_ADDR;
+-- 
+2.53.0
+

@@ -1,0 +1,153 @@
+From 0cb39c983d02e20cd0fb483362dd0fd9fab0de7a Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150561+emf37@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:08:12 +0800
+Subject: [PATCH 64/68] Z5II: patch the RTOS-loaded device tree before CPU3
+ hand-off
+
+The Z5II RTOS copies the Linux device tree out of SNOR_USER and records
+its addresses in its loader state block at 0x0A02FBF000:
+  +0x130  dtb address
+  +0x138  initrd address
+  +0x140  initrd length
+
+The raw tree has no linux,initrd-start/end on /chosen, and it still has
+the console property on nikon,nkj-uart (which makes the kernel driver
+discard receive). Before handing CPU3 to Linux, validate the FDT, open
+it in a scratch buffer, add the initrd range, remove the console
+property if present, and write it back in place. If the RTOS did not
+leave a valid tree, fall back to the fixed li-image dtb as before.
+This is the bootloader's dtb fix-up as a labelled stand-in.
+---
+ hw/arm/nikon-z63.c | 105 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 104 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 57362c4..e2bd804 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -3922,18 +3922,121 @@ static void z63_gic_release_ppis_to_nonsecure(unsigned cpu)
+  * instead produced a core fetching from 0x200: the state landed while the
+  * vCPU was elsewhere and was partly overwritten.
+  */
++
++/*
++ * Z5II: its RTOS copies Linux out of the NAND ANAND store itself
++ * (0x40c9de88).  From the NISI header it computes its own layout and
++ * keeps the three addresses in its loader state block at 0x0A02FBF000:
++ *   +0x130  dtb address      (0x0A07E51808 on li 0120i0)
++ *   +0x138  initrd address   (0x0A07E56000)
++ *   +0x140  initrd bytes     (0x01447DF0)
++ * The raw dtb it loaded still has the console property and no
++ * linux,initrd-start/end; on the body the boot ROM / bootloader fixup
++ * adds those, and this stand-in has to reproduce that effect before
++ * handing CPU3 over.  The Z 6III-style fixed li-image placement at
++ * 0x0A08000000 is not what this loader uses (the RTOS reuses that DRAM),
++ * so prefer the RTOS's own dtb when it is a valid FDT.
++ */
++#define Z5II_LI_STATE_BASE   0x0A02FBF000ULL
++#define Z5II_LI_STATE_DTB    0x130
++#define Z5II_LI_STATE_INITRD 0x138
++#define Z5II_LI_STATE_LEN    0x140
++#define Z5II_FDT_MAGIC_LE    0xedfe0dd0U   /* 0xd00dfeed big-endian in RAM */
++
++static bool z63_li_patch_rtos_dtb(uint64_t *pdtb)
++{
++    uint64_t st[3];
++    uint32_t magic;
++    g_autofree uint8_t *raw = NULL;
++    g_autofree uint8_t *buf = NULL;
++    uint64_t dtb, initrd, irlen;
++    int rc, node;
++    bool had_console;
++
++    cpu_physical_memory_read(Z5II_LI_STATE_BASE + Z5II_LI_STATE_DTB,
++                             st, sizeof(st));
++    dtb = st[0];
++    initrd = st[1];
++    irlen = st[2];
++    if (dtb < Z63_DRAM_BASE || dtb >= Z63_DRAM_BASE + Z63_DRAM_SIZE ||
++        (dtb & 7) || initrd <= dtb ||
++        initrd >= Z63_DRAM_BASE + Z63_DRAM_SIZE ||
++        irlen == 0 || dtb + 0x4000ULL > initrd) {
++        return false;
++    }
++    cpu_physical_memory_read(dtb, &magic, sizeof(magic));
++    if (magic != Z5II_FDT_MAGIC_LE) {
++        return false;
++    }
++    raw = g_malloc(Z63_LI_DTB_RESERVE);
++    buf = g_malloc0(Z63_LI_DTB_RESERVE);
++    cpu_physical_memory_read(dtb, raw, Z63_LI_DTB_RESERVE);
++    if (fdt_check_header(raw) != 0 || fdt_totalsize(raw) > Z63_LI_DTB_RESERVE) {
++        return false;
++    }
++    rc = fdt_open_into(raw, buf, Z63_LI_DTB_RESERVE);
++    if (rc != 0) {
++        error_report("Z63_LI_BOOT: fdt_open_into on the RTOS dtb at 0x%"
++                     PRIx64 ": %s", dtb, fdt_strerror(rc));
++        return false;
++    }
++    node = fdt_path_offset(buf, "/chosen");
++    if (node < 0) {
++        error_report("Z63_LI_BOOT: RTOS dtb has no /chosen node");
++        return false;
++    }
++    rc = fdt_setprop_u64(buf, node, "linux,initrd-start", initrd);
++    if (rc == 0) {
++        rc = fdt_setprop_u64(buf, node, "linux,initrd-end", initrd + irlen);
++    }
++    if (rc != 0) {
++        error_report("Z63_LI_BOOT: cannot set the initramfs range on the "
++                     "RTOS dtb: %s", fdt_strerror(rc));
++        return false;
++    }
++    node = fdt_node_offset_by_compatible(buf, -1, "nikon,nkj-uart");
++    had_console = node >= 0 &&
++                  fdt_getprop(buf, node, "console", NULL) != NULL;
++    if (had_console && fdt_delprop(buf, node, "console") != 0) {
++        error_report("Z63_LI_BOOT: cannot remove the console property from "
++                     "the RTOS dtb");
++        return false;
++    }
++    fdt_pack(buf);
++    if (fdt_totalsize(buf) > initrd - dtb) {
++        error_report("Z63_LI_BOOT: patched RTOS dtb (%u bytes) does not fit "
++                     "below initrd at 0x%" PRIx64,
++                     fdt_totalsize(buf), initrd);
++        return false;
++    }
++    cpu_physical_memory_write(dtb, buf, fdt_totalsize(buf));
++    error_report("Z63_LI_BOOT: using the RTOS-loaded dtb at 0x%" PRIx64
++                 " (initrd 0x%" PRIx64 "-0x%" PRIx64 ", console property %s)"
++                 " -- the bootloader's dtb fixup as a labelled stand-in",
++                 dtb, initrd, initrd + irlen,
++                 had_console ? "removed" : "was already absent");
++    *pdtb = dtb;
++    return true;
++}
++
+ static void z63_cpu3_handoff_on_cpu(CPUState *cs, run_on_cpu_data data)
+ {
+     NikonZ63State *s = data.host_ptr;
+     ARMCPU *cpu = ARM_CPU(cs);
+ 
++    uint64_t dtb = s->li_dtb_addr;
++
++    if (z63_li_patch_rtos_dtb(&dtb)) {
++        s->li_dtb_addr = dtb;
++    }
++
+     error_report("Z63_LI_BOOT: handing CPU3 to the LI payload at 0x%"
+                  PRIx64 " (dtb at 0x%" PRIx64 ") -- a labelled stand-in "
+                  "for the boot ROM's RTOS->Linux hand-off",
+                  s->cpu3_entry, s->li_dtb_addr);
+ 
+     /* arm64 Linux boot protocol: x0 = DTB physical address, x1..x3 = 0. */
+-    cpu->env.xregs[0] = s->li_dtb_addr;
++    cpu->env.xregs[0] = dtb;
+     cpu->env.xregs[1] = 0;
+     cpu->env.xregs[2] = 0;
+     cpu->env.xregs[3] = 0;
+-- 
+2.53.0
+
