@@ -24,6 +24,11 @@ Environment:
   Z5II_UI_MACHINE_EXTRA extra -machine options appended verbatim
   Z5II_UI_PORT         GDB stub TCP port (default: 12449)
   Z5II_UI_AFTER        extra seconds to wait after the screen settles
+  Z5II_UI_SAVE_DS=1    after SEQ, trigger the firmware DS task's settings
+                       save event (eventflag 0x1000 on 0xA03D34714) and wait
+                       Z5II_UI_SAVE_WAIT seconds (default 12). With the machine
+                       default snor-user-save=on this writes the settings
+                       records and power-down RAM dump to the SNOR_USER image.
   Z5II_UI_DEBUG=1      show gdb output
 
 Keys currently mapped (payload byte offsets):
@@ -55,6 +60,8 @@ OUT = os.environ.get("Z5II_UI_OUT", "/tmp/z5ui")
 SEQ = [s.strip() for s in os.environ.get("Z5II_UI_SEQ", "").split(",") if s.strip()]
 AFTER = float(os.environ.get("Z5II_UI_AFTER", "1.0"))
 NATURAL = os.environ.get("Z5II_UI_NATURAL", "") not in ("", "0")
+SAVE_DS = os.environ.get("Z5II_UI_SAVE_DS", "") not in ("", "0")
+SAVE_WAIT = float(os.environ.get("Z5II_UI_SAVE_WAIT", "12"))
 DEBUG = os.environ.get("Z5II_UI_DEBUG", "") not in ("", "0")
 MACHINE_EXTRA = os.environ.get("Z5II_UI_MACHINE_EXTRA", "")
 SNOR = os.environ.get("Z5II_UI_SNOR", "snor_user.bin")
@@ -265,6 +272,13 @@ quit
             if key not in KEY_OFF:
                 raise SystemExit("unknown key: " + key)
             tap(KEY_OFF[key], "%02d_%s" % (idx, key))
+        if SAVE_DS:
+            print("triggering firmware DS settings-save event")
+            # sub_4BE6F88(0xA03D34714, 0x1000): the DS task's event bits;
+            # 0x1000 runs its settings save (sub_4E9CADC(0)) and power-down
+            # record dump.  The target address is runtime 0x40D30F10.
+            gdb_call(0x40D30F10, 0xA03D34714, 0x1000, "save-ds")
+            time.sleep(SAVE_WAIT)
         print("done")
     finally:
         qemu.terminate()

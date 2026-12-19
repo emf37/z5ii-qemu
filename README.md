@@ -10,15 +10,15 @@ taps injected by `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     69 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     70 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0069 are the Z5II bring-up, display,
-hand-off, live-view-state, tool and SNOR write-back patches. The commands below run from the
+from the Z 6III project. Patches 0062-0070 are the Z5II bring-up, display,
+hand-off, live-view-state, tool, SNOR write-back and live-view/save patches. The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -54,6 +54,15 @@ scripts also run from this repository's copy when `Z5II_FW` and
   SNOR_USER, so those writes no longer vanish when QEMU exits. Use a copy
   of the image for each run, as with `nand=`; set `snor-user-save=off` to
   keep the input read-only.
+- **Real live-view capture pipeline.** With record 0x63's minimal parameter
+  table (`snor_user_sensor_tables.py`) and the deterministic firmware event
+  sequence driven by `z5ii-tools/z5ii_liveview.py`, the Z5II firmware's own
+  live-view/capture path configures engines 151, 1518 and 1543 and makes the
+  z9lab raw pipeline produce real frames: the verified run reached 177 frames
+  and three outputs (`640x480` NV12, `1024x680` NV12, `1920x1080` NV16). The
+  tool drives the firmware frontend event bits, capture init and the
+  event1508 group-0 enable through GDB; it still consumes the synthetic
+  `NZ9RAW1` bars input, not a physical sensor.
 - **Declared liveview-ready state.** `-machine liveview-ready=on` (the
   default) writes the five APPLV readiness words once when the Linux shell
   banner reaches UART0. With it, MENU runs the firmware's own transition
@@ -61,17 +70,24 @@ scripts also run from this repository's copy when `Z5II_FW` and
   unmodified register-level boot, where MENU does nothing. Setting `0x208C`
   (storage `0xA03EB4D0C`) is already cleared to zero by the firmware's own
   settings initialisation on this boot, so the shim does not write it.
+- **Settings persistence across restart.** The SNOR_USER write-back plus the
+  firmware DS task's settings-save event (`sub_4E9CADC(0)`: records plus the
+  power-down RAM dump) persists menu edits. Verified with the Dual-format
+  recording PB slot: edit it to Slot 2, trigger the DS save event with
+  `Z5II_UI_SAVE_DS=1`, exit and reboot with the same SNOR_USER image; the
+  Playback menu shows Slot 2. The Z5II power-down dump load PC `0x40c07cb4`
+  is accepted alongside the Z 6III `0x40c07914`, so the dump completes
+  without stopping on unmodeled sensor-interface words.
 
 ### What does not work yet
 
-- **No real sensor or live-view pipeline.** The `liveview-ready` state is a
-  declared stand-in for what the sensor capture path produces. The Z 9-style
-  capture path (`z9-capture=on`) now gets past the Z5II sensor version check
-  once record 0x63's `+0x117014` field is patched (see
-  `snor_user_sensor_version.py`): the "Error. Turn camera off and then on
-  again." dialog is gone and the 0x150c capture path starts. The zero-filled
-  sensor record still does not produce live frames or set the live-view-ready
-  state, so the shim remains required.
+- **Live-view still needs a driven event sequence, and the sensor data is
+  synthetic.** The `liveview-ready` shim remains required for the normal
+  MENU/app path, and live-view frames require the firmware event sequence in
+  `z5ii_liveview.py` rather than a normal boot. Record 0x63's parameter table
+  is a minimal declared fill, not recovered calibration, and the z9lab capture
+  models consume synthetic `NZ9RAW1` bars; the physical sensor protocol and
+  real calibration tables are not modeled or recovered.
 - **Still capture, playback, movie recording, card storage, USB, lens and
   Wi-Fi/Bluetooth** are not brought up or validated on the Z5II. The shared
   Z 6III models for those paths are in the tree but have not been adapted
@@ -82,9 +98,10 @@ scripts also run from this repository's copy when `Z5II_FW` and
 - **SNOR_USER is synthetic.** The real factory parameter partition has not
   been read from a body. `snor_user_build.py` builds the bring-up image from
   the firmware components, `snor_user_param_fix.py` zeroes two object-34 loop
-  counts, and `snor_user_sensor_version.py` sets the Z5II sensor version
-  field at record 0x63 `+0x117014` to `11 00`; these are diagnostic inputs,
-  not recovered calibration or per-unit data.
+  counts, `snor_user_sensor_version.py` sets the Z5II sensor version field at
+  record 0x63 `+0x117014` to `11 00`, and `snor_user_sensor_tables.py` writes
+  the minimal record 0x63 selector/parameter table; these are diagnostic
+  inputs, not recovered calibration or per-unit data.
 - **Setting 0x208C** is a settings-manager item, not a raw live-view flag:
   it lives in settings group 0x20 (item 0x8C), has type 9 (u32), size 4,
   storage pointer `0xA03EB4D0C` and default value 0. The generic getter
@@ -93,16 +110,11 @@ scripts also run from this repository's copy when `Z5II_FW` and
   storage were observed during boot or the tested menu path, and the
   `liveview-ready` shim does not write it. What menu item or state it
   ultimately represents is still not recovered.
-- **Settings persistence through a menu edit is only half fixed.** The
-  SNOR write-back now persists what the firmware actually writes: the
-  firmware's settings-save path erases/programs the settings journal and
-  RAM dump, and the changed `snor-user` image retains those bytes across
-  restarts (verified with the firmware settings-save path: the image hash
-  changes after the journal erase/program sequence). However, a menu
-  change made in the current session (tested with the Dual-format PB slot
-  setting) did not itself reach that save path before exit, because the
-  firmware saves the journal on its power-down/standby path, which the
-  incomplete live-view pipeline does not currently reach reliably.
+- **Menu edits still need an explicit save trigger in this emulation.** A
+  menu change alone does not reach the firmware's save path before QEMU is
+  terminated. Use `Z5II_UI_SAVE_DS=1` (DS task event flag `0x1000`) after the
+  edit; normal power-off/standby triggering through the real body MCU has not
+  yet been validated.
 
 The machine follows one rule: an access that no model claims stops the VM and
 prints the PC. It never returns an invented value. `-action shutdown=pause`
@@ -119,8 +131,8 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. Applying the 69-patch series
-gives tree `ea796fd4`, which builds from scratch with the commands above.
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. Applying the 70-patch series
+gives tree `01f5f83e`, which builds from scratch with the commands above.
 
 `--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
 the SDK no longer has `PGTask_t` (macOS 27); the machine does not use that
@@ -166,8 +178,10 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
   # snor_user_raw.bin sha256: c713102775d642963021c9db210711827b9d1f40f1a2b831bf137b528923111f
   python3 z5ii-tools/snor_user_param_fix.py snor_user_raw.bin snor_user_tmp.bin
   # snor_user_tmp.bin sha256: 62e4cd9e190740addf8b4d2f5afe455df6c2fff5707d02218579954208433181
-  python3 z5ii-tools/snor_user_sensor_version.py snor_user_tmp.bin snor_user.bin
-  # snor_user.bin     sha256: 35cea8fb3bb420b40704752fac705e04d37cabc0467a5c050d7c1bbeddb54b36
+  python3 z5ii-tools/snor_user_sensor_version.py snor_user_tmp.bin snor_user_ver.bin
+  # snor_user_ver.bin sha256: 35cea8fb3bb420b40704752fac705e04d37cabc0467a5c050d7c1bbeddb54b36
+  python3 z5ii-tools/snor_user_sensor_tables.py snor_user_ver.bin snor_user.bin
+  # snor_user.bin     sha256: e619df0988bfa21b336cbf54c5266fc3c9f67136b1f8bc64fb35d6a206cdb653
   ```
 
   The builder lays out the ENDM subpartition sentinels, `_tpj01_0210.bin` at
@@ -177,8 +191,12 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
   config builder treats `0xffffffff` as a loop count and wipes DRAM. The
   sensor version fix writes `11 00` at record 0x63 `+0x117014`, matching the
   Z5II check at runtime `0x41146D70` (the Z 6III `+0x117ab4` field is not
-  read by this firmware) and clearing the capture-path error dialog. A real
-  per-unit SNOR_USER dump from a camera would replace the synthetic image.
+  read by this firmware) and clearing the capture-path error dialog.
+  `snor_user_sensor_tables.py` fills the minimal record 0x63 live-view table
+  (selector bytes at `+0x10EAB0` all point at entry 1 at `+0x10EAD0`, with
+  size 1024 and mode 0); the live-view config reader at runtime `0x41147D88`
+  faults when that selector is zero. A real per-unit SNOR_USER dump from a
+  camera would replace the synthetic image.
   Give each run its own copy: with `snor-user-save=on` (default) the
   firmware's settings-journal writes are written back to this file.
 
@@ -255,10 +273,51 @@ Environment variables:
 - `Z5II_UI_OUT` — output prefix (default `/tmp/z5ui`).
 - `Z5II_UI_PORT` — GDB stub TCP port (default `12449`).
 - `Z5II_UI_MACHINE_EXTRA` — text appended to the `-machine` argument.
+- `Z5II_UI_SAVE_DS=1` — after the key sequence, trigger the firmware DS task's
+  settings-save event (event flag `0x1000`) and wait `Z5II_UI_SAVE_WAIT`
+  seconds (default 12). With `snor-user-save=on` this writes the settings
+  records and power-down RAM dump into the SNOR_USER image.
 - `Z5II_UI_DEBUG=1` — show GDB output.
 
 Run from this repository's copy by setting `Z5II_FW` and `Z5II_UI_QEMU` to
 the firmware folder and patched-tree binary.
+
+Menu setting persistence across a restart (worked example, Dual-format PB
+slot):
+
+```sh
+cp snor_user.bin persist_snor.bin
+cp nand.img persist_nand.img
+Z5II_FW="$FW" Z5II_UI_NATURAL=1 Z5II_UI_SNOR=persist_snor.bin \
+  Z5II_UI_NAND=persist_nand.img Z5II_UI_OUT=/tmp/z5persist \
+  Z5II_UI_SEQ=menu,left,down,down,down,right,down,down,down,down,right,down,ok \
+  Z5II_UI_SAVE_DS=1 python3 z5ii-tools/z5ii_qemu_ui.py
+# Reboot the same SNOR_USER image and navigate back to the row:
+Z5II_FW="$FW" Z5II_UI_NATURAL=1 Z5II_UI_SNOR=persist_snor.bin \
+  Z5II_UI_NAND=persist_nand.img Z5II_UI_OUT=/tmp/z5verify \
+  Z5II_UI_SEQ=menu,left,down,down,down,right,down,down,down,down \
+  python3 z5ii-tools/z5ii_qemu_ui.py
+# /tmp/z5verify_10_down.png now shows Dual-format recording PB slot [2].
+```
+
+### Live-view pipeline check
+
+`z5ii-tools/z5ii_liveview.py` runs the firmware's live-view/capture sequence
+and asserts that the z9lab raw pipeline produced frames:
+
+```sh
+cp snor_user.bin lv_snor.bin
+cp nand.img lv_nand.img
+Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
+    python3 z5ii-tools/z5ii_liveview.py
+```
+
+A successful run prints `frames=...` (verified: `frames=177 bytes=1000488960
+rejects=0 batches=44`) and three output planes (`640x480` NV12, `1024x680`
+NV12, `1920x1080` NV16). If `bars.raw` is absent the tool writes a synthetic
+`NZ9RAW1` test pattern; `snor-user-save=off` keeps the SNOR image unchanged.
+The tool drives the firmware handlers with GDB (`sub_4E11E74` event bits,
+`sub_4EC731C` capture init and the event1508 driver enable at `0x40C2BE2C`).
 
 ## Inside the patches
 
@@ -282,6 +341,10 @@ the firmware folder and patched-tree binary.
 - Patch `0069` adds the `snor-user-save` property and writes completed NOR
   erase/program ranges back to the SNOR_USER image file, so the firmware's
   settings journal and power-down RAM dump survive QEMU exit.
+- Patch `0070` adds the minimal record 0x63 sensor-table tool and
+  `z5ii_liveview.py`, accepts the Z5II power-down register-dump load PC
+  `0x40c07cb4` alongside the Z 6III `0x40c07914` in `z63_ramdmp_load`, and
+  adds `Z5II_UI_SAVE_DS=1` to trigger the firmware DS settings-save event.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -297,6 +360,7 @@ the firmware folder and patched-tree binary.
 | 0067 | Z5II: declared liveview-ready state for the APPLV MENU path |
 | 0068 | Z5II tools: UI driver, input provisioning and sensor version fix |
 | 0069 | Z5II: write SNOR_USER settings journal changes back to the image file |
+| 0070 | Z5II: live-view sensor tables, power-down dump PC and save tools |
 
 ## Acknowledgements
 

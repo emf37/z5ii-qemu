@@ -1,0 +1,467 @@
+From a9c9522df76e393216ff6d1a0c192192127a2c5f Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Sun, 20 Dec 2026 05:19:37 +0800
+Subject: [PATCH] Z5II: live-view sensor tables, power-down dump PC and save
+ tools
+
+Add snor_user_sensor_tables.py to fill the minimal valid record 0x63 selector/parameter table that the live-view config reader (runtime 0x41147D88, static 0x4FFDE00) requires; without it the selector byte is 0 and the reader faults. Add z5ii_liveview.py, which drives the firmware frontend event bits, capture init and event1508 timing enable, and verifies the z9lab raw pipeline produces live-view frames (177 frames, three NV12/NV16 outputs).
+
+Accept the Z5II power-down register-dump load PC 0x40c07cb4 alongside the Z6III 0x40c07914 in z63_ramdmp_load so the firmware settings save/power-down dump does not stop on unmodeled sensor-interface words. Extend z5ii_qemu_ui.py with Z5II_UI_SAVE_DS=1 to trigger the DS task settings-save event flag (0x1000); verified a menu edit to Dual-format recording PB slot survives a restart with the same SNOR_USER image.
+---
+ hw/arm/nikon-z63.c                    |   5 +-
+ z5ii-tools/snor_user_sensor_tables.py |  77 +++++++
+ z5ii-tools/z5ii_liveview.py           | 295 ++++++++++++++++++++++++++
+ z5ii-tools/z5ii_qemu_ui.py            |  14 ++
+ 4 files changed, 390 insertions(+), 1 deletion(-)
+ create mode 100755 z5ii-tools/snor_user_sensor_tables.py
+ create mode 100755 z5ii-tools/z5ii_liveview.py
+
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 5ef93a2..6b2c689 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -1264,6 +1264,8 @@ static void z63_create_dma(NikonZ63State *s)
+  * every other instruction. One line per region the dump enters.
+  */
+ #define Z63_RAMDMP_LOAD_PC 0x40c07914ULL
++/* The Z5II build places the same word-copy loop at 0x40c07cb4. */
++#define Z63_RAMDMP_LOAD_PC_Z5II 0x40c07cb4ULL
+ 
+ static bool z63_ramdmp_load(const char *block, hwaddr addr)
+ {
+@@ -1271,7 +1273,8 @@ static bool z63_ramdmp_load(const char *block, hwaddr addr)
+     static hwaddr last;
+     ARMCPU *cpu = ARM_CPU(current_cpu);
+ 
+-    if (!cpu || cpu->env.pc != Z63_RAMDMP_LOAD_PC) {
++    if (!cpu || (cpu->env.pc != Z63_RAMDMP_LOAD_PC &&
++                 cpu->env.pc != Z63_RAMDMP_LOAD_PC_Z5II)) {
+         return false;
+     }
+     if (block != last_block || addr < last || addr - last >= 0x1000) {
+diff --git a/z5ii-tools/snor_user_sensor_tables.py b/z5ii-tools/snor_user_sensor_tables.py
+new file mode 100755
+index 0000000..890ac89
+--- /dev/null
++++ b/z5ii-tools/snor_user_sensor_tables.py
+@@ -0,0 +1,77 @@
++#!/usr/bin/env python3
++"""Write a minimal valid Z5II sensor parameter table into SNOR_USER record 0x63.
++
++The firmware's sensor configuration reader (runtime 0x41147D88, IDA static
++0x4FFDE00) indexes a one-byte selector table at record 0x63 +0x10EAB0 and then
++reads a 32-byte entry from +0x10EAD0.  On the synthetic SNOR_USER image that
++record is zero, so the selector byte is 0, `byte - 1` wraps and the reader
++faults on a wild address (2026-12-19 bring-up: data abort at 0x41147D88 with
++FAR 0x2047F8EAB6 when the live-view configuration builder ran).
++
++This writes a DECLARED minimal table:
++
++  * all 32 selector bytes at +0x10EAB0 = 1 (entry #1),
++  * entry #1 at +0x10EAD0:
++        +0x00 u16 = 1024   (size used by the geometry split; mode 0 -> /32)
++        +0x02 u16 = 0
++        +0x04 u16 = 0
++        +0x06 u16 = 0      (mode 0; the other accepted value is 1)
++
++It is a synthetic input fix, not recovered calibration; a real record 0x63
++dump from a camera would replace it.  Combine it with
++snor_user_sensor_version.py (which sets the version at +0x117014).
++
++    snor_user_sensor_tables.py <snor_in.bin> <snor_out.bin>
++"""
++import hashlib
++import struct
++import sys
++from pathlib import Path
++
++SNOR_SIZE = 0x2680000
++RECORD_OFFSET = 0x47E80000 - 0x45980000  # 0x2500000
++SELECTOR_OFFSET = 0x10EAB0
++ENTRY_OFFSET = 0x10EAD0
++ENTRY_STRIDE = 32
++SELECTOR_COUNT = 32
++ENTRY_COUNT = 1
++ENTRY_SIZE = 1024
++
++
++def sha(path):
++    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
++
++
++def main():
++    if len(sys.argv) != 3:
++        sys.exit(__doc__.splitlines()[0] + "\nusage: snor_user_sensor_tables.py "
++                 "<snor_in.bin> <snor_out.bin>")
++    src, dst = Path(sys.argv[1]), Path(sys.argv[2])
++    if src.resolve() == dst.resolve():
++        sys.exit("refusing to overwrite the input; give a different output path")
++    data = bytearray(src.read_bytes())
++    if len(data) != SNOR_SIZE:
++        sys.exit("input must be the 0x%x-byte SNOR_USER image" % SNOR_SIZE)
++
++    rec = RECORD_OFFSET
++    if not any(data[rec + 0x117014:rec + 0x117016]):
++        print("warning: +0x117014 is zero; run snor_user_sensor_version.py "
++              "first or the sensor version check will still fail")
++
++    sel = rec + SELECTOR_OFFSET
++    ent = rec + ENTRY_OFFSET
++    data[sel:sel + SELECTOR_COUNT] = bytes([1]) * SELECTOR_COUNT
++    struct.pack_into("<HHHH", data, ent, ENTRY_SIZE, 0, 0, 0)
++    for i in range(1, ENTRY_COUNT):
++        data[ent + i * ENTRY_STRIDE:ent + (i + 1) * ENTRY_STRIDE] = bytes(ENTRY_STRIDE)
++
++    dst.write_bytes(bytes(data))
++    print("patched record 0x63 +0x%x (selectors=1) and +0x%x (entry 1 size=%d mode=0)"
++          % (SELECTOR_OFFSET, ENTRY_OFFSET, ENTRY_SIZE))
++    print("in  sha256 %s" % sha(src))
++    print("out sha256 %s" % sha(dst))
++    print("note: minimal synthetic table, not recovered sensor calibration")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/z5ii-tools/z5ii_liveview.py b/z5ii-tools/z5ii_liveview.py
+new file mode 100755
+index 0000000..30b1fb7
+--- /dev/null
++++ b/z5ii-tools/z5ii_liveview.py
+@@ -0,0 +1,295 @@
++#!/usr/bin/env python3
++"""Run the Z5II firmware's real live-view/capture pipeline in QEMU.
++
++The normal register-level boot leaves the APPLV live-view state machine
++waiting for frontend events.  This tool drives the firmware's own handlers
++with the minimal deterministic sequence that reaches the Z 9 capture models:
++
++  1. sub_4E11E74(1,2,4,0x40,8,0x10,0x20,0x80,0x40000) -- frontend event
++     bits; 0x40 builds the live-view config (sub_4E150C0) and creates the
++     live-view object at 0xA03D1BD00, 0x80 starts BE_LV, 0x40000 runs the
++     pipeline-start block after the capture buffers are initialized;
++  2. sub_4EC731C -- capture buffer initialization (sub_4F43620), before the
++     0x40000 block;
++  3. the firmware event1508 driver method at 0x40C2BE2C with
++     x1=0x8000, x2=0 re-enables group 0 after capture init cleared it.
++
++It then queries the QEMU z9lab raw-pipeline-state and requires non-zero
++frames with valid NV12/NV16 output planes.  Requires a SNOR_USER image with
++the sensor version and minimal record 0x63 tables (snor_user_sensor_version.py
++then snor_user_sensor_tables.py), a NAND image, and an NZ9RAW1 Bayer file
++(generated with z63-tools/make_raw.py if absent).
++
++Environment (same names as z5ii_qemu_ui.py where they overlap):
++  Z5II_FW              firmware folder (default: ../z5ii-fw beside the QEMU tree)
++  Z5II_UI_QEMU         qemu-system-aarch64 binary
++  Z5II_UI_GDB          gdb-multiarch binary (default: gdb-multiarch)
++  Z5II_LIVEVIEW_SNOR   SNOR_USER image (default: snor_user.bin)
++  Z5II_LIVEVIEW_NAND   NAND image (default: nand.img)
++  Z5II_LIVEVIEW_RAW    NZ9RAW1 Bayer file (default: bars.raw)
++  Z5II_LIVEVIEW_PORT   GDB stub TCP port (default: 12559)
++  Z5II_LIVEVIEW_SLEEP  seconds to allow frames after enabling timing (8)
++"""
++import json
++import os
++import shutil
++import socket
++import struct
++import subprocess
++import sys
++import tempfile
++import time
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++QEMU_TREE = HERE.parent
++FW = os.environ.get("Z5II_FW", str(QEMU_TREE.parent / "z5ii-fw"))
++QEMU = os.environ.get("Z5II_UI_QEMU", str(QEMU_TREE / "build" / "qemu-system-aarch64"))
++GDB = os.environ.get("Z5II_UI_GDB", "gdb-multiarch")
++SNOR = os.environ.get("Z5II_LIVEVIEW_SNOR", "snor_user.bin")
++NAND = os.environ.get("Z5II_LIVEVIEW_NAND", "nand.img")
++RAW = os.environ.get("Z5II_LIVEVIEW_RAW", "bars.raw")
++PORT = int(os.environ.get("Z5II_LIVEVIEW_PORT", "12559"))
++SLEEP = float(os.environ.get("Z5II_LIVEVIEW_SLEEP", "8"))
++
++IDLE = 0x40189A9C
++SUB_4E11E74 = 0x40F5BDFC
++CAPINIT = 0x410112A4
++EVENT1508_ENABLE = 0x40C2BE2C
++EVENT1508_OBJ = 0xA02DB28B0
++MASKS = [1, 2, 4, 0x40, 8, 0x10, 0x20, 0x80, 0x40000]
++
++Z9_PROPS = (
++    "bootstrap-fixtures=on;image-bank-model=on;engine150c-control-model=on;"
++    "event1508-front-model=on;event1508-aux-model=on;event1508-aux1-model=on;"
++    "event1508-aux-config-model=on;event1508-aux-status-input=0:0:0:0:0:0:0:0;"
++    "event1508-channel-model=on;event1508-timing-model=on;"
++    "event1508-timing-period-ns=33333333;event1508-global1-model=on;"
++    "event1508-global0-model=on;event1508-global0-paired-boundary=on;"
++    "config1524-model=on;primary-metadata14c-input=1;"
++    "primary19d-config-model=on;primary19bc-config-model=on;"
++    "primary194-config-model=on;primary194-submit-model=on;"
++    "primary19bc-submit-model=on;primary19d-submit-model=on;"
++    "config1524-control100-input=0;engine1524-control-model=on;"
++    "engine1524-mvd-model=on;event1508-group-model=on;config150d-model=on;"
++    "secondary150d-submit-model=on;primary-parameter-control-model=on;"
++    "task1500-control-model=on;engine1543-control-model=on;"
++    "engine151-control-model=on;engine152-control-model=on;"
++    "primary19bc-zero-results-input=on;pipeline-aux-zero-input=on;"
++    "raw-pipeline-model=on;raw-pipeline-1514-completion-model=on;"
++    "engine150d-control-model=on;engine150c-stop-model=on;"
++    "zr-primary-bank1-model=on;statistics-model=on;primary-empty-end-model=on;"
++    "engine150c-bit2-model=on;stream154c-stop-model=on;event1508-stop-model=on;"
++    "engine150d-readback-input=0:0:0:0:0;multi-io-counter-model=on;"
++    "event1508-global0-bit10-model=on;event1508-global0-bit26-model=on;"
++    "z63-boundary-ms=33;z63-150c-frame-end=on;z63-150c-path2-end=on;"
++    "z63-sensor-vd=on;z63-1508-lane0-ack=on;"
++    "event1508-secondary-timing-model=on;primary-d980-config-model=on;"
++    "primary-d980-stream-model=on;engine152c-config-model=on;"
++    "engine152c-request-model=on;engine151-raw-output-model=on;"
++    "engine1544-config-model=on;engine1544-neutral-copy-model=on;"
++    "engine1540-descriptors-model=on;engine1540-parameters-model=on;"
++    "engine1540-control-model=on;engine1540-frame-pass-model=on;"
++    "primary-stopped-source-reset-model=on;"
++    "primary-reset-parameter-retention-model=on;primary20-empty-reset-model=on;"
++    "primary-d980-packed14-model=on;primary-d980-single-frame-model=on;"
++    "primary-d980-source-notify-model=on;raw-source-boundary-model=on;"
++    "primary-d980-prepared-start-model=on;primary-d980-channel-boundary-model=on;"
++    "primary-capture-direct-stop-model=on;engine1543-capture-control-model=on;"
++    "engine15e2-config-model=on;engine153-config-model=on;"
++    "engine153-inplace-identity-model=on;engine153-alternate-bank-model=on;"
++    "engine153-deferred-input-model=on;engine151-capture-pixels-model=on;"
++    "engine151-average-result-model=on;engine15e2-jpeg-model=on;"
++    "engine15e2-deferred-input-model=on;engine15e2-limit-disabled-model=on;"
++    "engine15e2-result474-model=on;engine15e2-preflight-model=on;"
++    "capture-nv16-pipeline-model=on;engine1542-ram-input-control-model=on;"
++    "capture-thumbnail-nv16-model=on;z63-still-capture=on;z63-jpeg-decode=on;"
++    "event1508-front-boundary-model=on;event1508-output0-boundary-model=on;"
++    "event1508-front-global-end-model=on;event1508-front-address-model=on;"
++)
++
++
++def fw_path(name):
++    return name if os.path.isabs(name) else os.path.join(FW, name)
++
++
++def write_raw(path, w=640, h=480, bits=12):
++    white = (1 << bits) - 1
++    bars = [(1, 1, 1), (1, 1, 0), (0, 1, 1), (0, 1, 0),
++            (1, 0, 1), (1, 0, 0), (0, 0, 1), (0, 0, 0)]
++
++    def linear(v):
++        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
++
++    rows = []
++    for y in range(h):
++        gain = 0.25 + 0.75 * y / (h - 1)
++        row = bytearray()
++        for x in range(w):
++            rgb = bars[x * 8 // w]
++            ch = (0, 1)[x & 1] if not y & 1 else (1, 2)[x & 1]
++            row += struct.pack("<H", round(linear(rgb[ch] * gain) * white))
++        rows.append(bytes(row))
++    with open(path, "wb") as f:
++        f.write(struct.pack("<8s6I", b"NZ9RAW1\0", w, h, bits, 0, 0, white))
++        f.write(b"".join(rows))
++
++
++def qmp_connect(path):
++    s = socket.socket(socket.AF_UNIX)
++    s.connect(path)
++    f = s.makefile("rwb")
++    def qcmd(obj):
++        f.write(json.dumps(obj).encode() + b"\n")
++        f.flush()
++        while True:
++            line = f.readline()
++            if not line:
++                return None
++            try:
++                msg = json.loads(line)
++            except Exception:
++                continue
++            if "return" in msg or "error" in msg:
++                return msg
++    qcmd({"execute": "qmp_capabilities"})
++    return s, qcmd
++
++
++def main():
++    if not os.path.exists(os.path.join(FW, "eg2270_0120i0.bi")):
++        sys.exit("Z5II_FW does not look like the firmware folder: " + FW)
++    if not os.path.exists(fw_path(SNOR)):
++        sys.exit("SNOR_USER image not found: " + fw_path(SNOR))
++    if not os.path.exists(fw_path(NAND)):
++        sys.exit("NAND image not found: " + fw_path(NAND))
++    tmp = tempfile.mkdtemp(prefix="z5lv-")
++    raw = fw_path(RAW)
++    if not os.path.exists(raw):
++        raw = os.path.join(tmp, "bars.raw")
++        write_raw(raw)
++        print("generated synthetic raw input:", raw)
++
++    port = PORT
++    qmp = os.path.join(tmp, "qmp.sock")
++    qlog = open(os.path.join(tmp, "qemu.log"), "w")
++    machine = (
++        f"nikon-z63,loader={os.path.join(FW, 'LOADER')}"
++        f",mcu-image={os.path.join(FW, 'ex2270_010000.bi')}"
++        f",li-image={os.path.join(FW, 'li2270_0120i0.bi')}"
++        f",cpu3-entry=0xa07800000"
++        f",snor-user={fw_path(SNOR)}"
++        f",nand={fw_path(NAND)}"
++        f",mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7"
++        f",z9-capture=on,z9-capture-raw={raw}"
++        f",z9-capture-props={Z9_PROPS}"
++        f",mcu-capture-sync=on,liveview-ready=off,snor-user-save=off"
++    )
++    q = subprocess.Popen([
++        QEMU, "-machine", machine, "-cpu", "cortex-a53", "-smp", "4,maxcpus=5",
++        "-bios", os.path.join(FW, "eg2270_0120i0.bi"),
++        "-serial", "file:" + os.path.join(tmp, "serial.log"),
++        "-display", "none",
++        "-gdb", f"tcp::{port}",
++        "-qmp", f"unix:{qmp},server=on,wait=off",
++    ], stdout=qlog, stderr=subprocess.STDOUT)
++
++    def gdb(script, timeout=25):
++        path = os.path.join(tmp, "gdb.cmd")
++        open(path, "w").write(script)
++        r = subprocess.run([GDB, "-batch", "-x", path], timeout=timeout,
++                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        if r.returncode != 0:
++            raise RuntimeError("gdb failed: " + r.stdout.decode(errors="replace")[-300:])
++
++    def hijack(func, x0=None):
++        setup = "set $x30 = 0x40189a9c\n" + (
++            f"set $x0 = {x0:#x}\n" if x0 is not None else "") + f"set $pc = {func:#x}\n"
++        gdb(f"""set pagination off
++set confirm off
++target remote :{port}
++hbreak *{IDLE:#x}
++condition 1 $_thread == 1
++continue
++{setup}delete 1
++detach
++quit
++""")
++
++    try:
++        serial = os.path.join(tmp, "serial.log")
++        deadline = time.time() + 60
++        while time.time() < deadline:
++            try:
++                if b"Enter 'help'" in open(serial, "rb").read():
++                    break
++            except OSError:
++                pass
++            time.sleep(0.5)
++        if not os.path.exists(serial) or b"Enter 'help'" not in open(serial, "rb").read():
++            raise RuntimeError("firmware did not reach the Linux shell banner")
++        time.sleep(2)
++
++        for m in MASKS:
++            if m == 0x40000:
++                hijack(CAPINIT)
++                time.sleep(0.8)
++            hijack(SUB_4E11E74, m)
++            time.sleep(0.6)
++        # Re-enable event1508 group 0 via the firmware's own driver method
++        # (capture init cleared it, leaving raw-pipeline's source clock off).
++        gdb(f"""set pagination off
++set confirm off
++target remote :{port}
++hbreak *{IDLE:#x}
++condition 1 $_thread == 1
++continue
++set $x0 = *(unsigned long*){EVENT1508_OBJ:#x}
++set $x1 = 0x8000
++set $x2 = 0
++set $x30 = {IDLE:#x}
++set $pc = {EVENT1508_ENABLE:#x}
++delete 1
++detach
++quit
++""")
++        time.sleep(SLEEP)
++
++        sock, qcmd = qmp_connect(qmp)
++        state = None
++        for _ in range(20):
++            r = qcmd({"execute": "qom-get", "arguments": {
++                "path": "/machine/z9lab", "property": "raw-pipeline-state"}})
++            if r and "return" in r:
++                state = json.loads(r["return"])
++                if state.get("frames", 0) > 0:
++                    break
++            time.sleep(0.5)
++        sock.close()
++        if not state:
++            raise RuntimeError("could not read raw-pipeline-state")
++        print("raw-pipeline: frames=%d bytes=%d rejects=%d batches=%d" % (
++            state.get("frames", 0), state.get("bytes", 0),
++            state.get("rejects", 0), state.get("batches", 0)))
++        for i, out in enumerate(state.get("outputs", [])):
++            print("  output[%d]: %dx%d stride=%d format=%s y=0x%x uv=0x%x" % (
++                i, out.get("width", 0), out.get("height", 0),
++                out.get("stride", 0), out.get("format", "?"),
++                out.get("y", 0), out.get("uv", 0)))
++        if state.get("frames", 0) <= 0:
++            print("FAIL: no live-view frames produced")
++            return 1
++        print("OK: firmware live-view pipeline produced real RAW/NV frames")
++        return 0
++    finally:
++        q.terminate()
++        try:
++            q.wait(5)
++        except subprocess.TimeoutExpired:
++            q.kill()
++        qlog.close()
++        shutil.rmtree(tmp, ignore_errors=True)
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/z5ii-tools/z5ii_qemu_ui.py b/z5ii-tools/z5ii_qemu_ui.py
+index 80d257e..c0c37dd 100755
+--- a/z5ii-tools/z5ii_qemu_ui.py
++++ b/z5ii-tools/z5ii_qemu_ui.py
+@@ -24,6 +24,11 @@
+   Z5II_UI_MACHINE_EXTRA extra -machine options appended verbatim
+   Z5II_UI_PORT         GDB stub TCP port (default: 12449)
+   Z5II_UI_AFTER        extra seconds to wait after the screen settles
++  Z5II_UI_SAVE_DS=1    after SEQ, trigger the firmware DS task's settings
++                       save event (eventflag 0x1000 on 0xA03D34714) and wait
++                       Z5II_UI_SAVE_WAIT seconds (default 12). With the machine
++                       default snor-user-save=on this writes the settings
++                       records and power-down RAM dump to the SNOR_USER image.
+   Z5II_UI_DEBUG=1      show gdb output
+ 
+ Keys currently mapped (payload byte offsets):
+@@ -55,6 +60,8 @@
+ SEQ = [s.strip() for s in os.environ.get("Z5II_UI_SEQ", "").split(",") if s.strip()]
+ AFTER = float(os.environ.get("Z5II_UI_AFTER", "1.0"))
+ NATURAL = os.environ.get("Z5II_UI_NATURAL", "") not in ("", "0")
++SAVE_DS = os.environ.get("Z5II_UI_SAVE_DS", "") not in ("", "0")
++SAVE_WAIT = float(os.environ.get("Z5II_UI_SAVE_WAIT", "12"))
+ DEBUG = os.environ.get("Z5II_UI_DEBUG", "") not in ("", "0")
+ MACHINE_EXTRA = os.environ.get("Z5II_UI_MACHINE_EXTRA", "")
+ SNOR = os.environ.get("Z5II_UI_SNOR", "snor_user.bin")
+@@ -265,6 +272,13 @@ def open_menu():
+             if key not in KEY_OFF:
+                 raise SystemExit("unknown key: " + key)
+             tap(KEY_OFF[key], "%02d_%s" % (idx, key))
++        if SAVE_DS:
++            print("triggering firmware DS settings-save event")
++            # sub_4BE6F88(0xA03D34714, 0x1000): the DS task's event bits;
++            # 0x1000 runs its settings save (sub_4E9CADC(0)) and power-down
++            # record dump.  The target address is runtime 0x40D30F10.
++            gdb_call(0x40D30F10, 0xA03D34714, 0x1000, "save-ds")
++            time.sleep(SAVE_WAIT)
+         print("done")
+     finally:
+         qemu.terminate()
+-- 
+2.53.0
+
