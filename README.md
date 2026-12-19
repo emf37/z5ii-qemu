@@ -102,14 +102,23 @@ scripts also run from this repository's copy when `Z5II_FW` and
   record 0x63 `+0x117014` to `11 00`, and `snor_user_sensor_tables.py` writes
   the minimal record 0x63 selector/parameter table; these are diagnostic
   inputs, not recovered calibration or per-unit data.
-- **Setting 0x208C** is a settings-manager item, not a raw live-view flag:
-  it lives in settings group 0x20 (item 0x8C), has type 9 (u32), size 4,
-  storage pointer `0xA03EB4D0C` and default value 0. The generic getter
-  `sub_4E9FBDC` (with wrappers `sub_4E9D324` and `sub_42AEDBC`) reads it,
-  and several hundred menu/UI predicates query it; no writes to its
-  storage were observed during boot or the tested menu path, and the
-  `liveview-ready` shim does not write it. What menu item or state it
-  ultimately represents is still not recovered.
+- **Setting 0x208C** is an internal settings-manager item, not a raw
+  live-view flag or a named menu setting: it lives in settings group 0x20
+  (item 0x8C), has type 9 (u32), size 4, storage pointer `0xA03EB4D0C` and
+  default value 0. The generic getter `sub_4E9FBDC` (with wrappers
+  `sub_4E9D324` and `sub_42AEDBC`) reads it. The firmware's name table
+  (`0x89D63D0` pointers, `0x89D8320` setting IDs) maps the 1002 named
+  `eDSID_Setting_*` entries to IDs through `0x064A` and has no name for
+  `0x208C`, so no user-facing menu label can be recovered from it. Its
+  boot-time role is concrete: `sub_4C0E7DC` reads it as the fallback for
+  internal setting `0x0003` when internal `0x2725` is clear, combines it
+  with `FuncReleaseButton` (`0x158D`), and stores state 1/2/4 in an object
+  field. On a change, `sub_4E3710C` updates global `0xA03D20EB4` and
+  enables/disables feature flags 77/78 and event 40 when the value is 1.
+  UI/menu predicates (`sub_42449A0`, `sub_44F47F4`, `sub_456588C`) query it
+  as an internal gate. No writes to its storage were observed during boot or
+  the tested menu paths, and the `liveview-ready` shim does not write it;
+  what product feature the 77/78 gates name is still not recovered.
 - **Menu edits still need an explicit save trigger in this emulation.** A
   menu change alone does not reach the firmware's save path before QEMU is
   terminated. Use `Z5II_UI_SAVE_DS=1` (DS task event flag `0x1000`) after the
