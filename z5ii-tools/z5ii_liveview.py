@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 """Run the Z5II firmware's real live-view/capture pipeline in QEMU.
 
-The normal register-level boot leaves the APPLV live-view state machine
-waiting for frontend events.  This tool drives the firmware's own handlers
-with the minimal deterministic sequence that reaches the Z 9 capture models:
+With the RTOS releasing CPU3 itself (no li-image/cpu3-entry stand-in), the
+normal boot starts live-view on its own: once the Linux shell banner is on
+UART0, the firmware's own APPLV/event1508 path is already driving engines
+151/1518/1543 and the z9lab raw pipeline is producing NV12/NV16 frames.
+This tool boots that real path, waits for the shell, then queries the QEMU
+z9lab raw-pipeline-state and requires non-zero frames with valid output
+planes.
+
+Optional deterministic drive (Z5II_LIVEVIEW_DRIVE=1): on kernels or boot
+states where APPLV does not auto-start, the tool can still inject the
+firmware frontend event sequence:
 
   1. sub_4E11E74(1,2,4,0x40,8,0x10,0x20,0x80,0x40000) -- frontend event
      bits; 0x40 builds the live-view config (sub_4E150C0) and creates the
@@ -14,11 +22,10 @@ with the minimal deterministic sequence that reaches the Z 9 capture models:
   3. the firmware event1508 driver method at 0x40C2BE2C with
      x1=0x8000, x2=0 re-enables group 0 after capture init cleared it.
 
-It then queries the QEMU z9lab raw-pipeline-state and requires non-zero
-frames with valid NV12/NV16 output planes.  Requires a SNOR_USER image with
-the sensor version and minimal record 0x63 tables (snor_user_sensor_version.py
-then snor_user_sensor_tables.py), a NAND image, and an NZ9RAW1 Bayer file
-(generated with z63-tools/make_raw.py if absent).
+Requires a SNOR_USER image with the sensor version and minimal record 0x63
+tables (snor_user_sensor_version.py then snor_user_sensor_tables.py), a
+NAND image, and an NZ9RAW1 Bayer file (generated with z63-tools/make_raw.py
+if absent).
 
 Environment (same names as z5ii_qemu_ui.py where they overlap):
   Z5II_FW              firmware folder (default: ../z5ii-fw beside the QEMU tree)
@@ -28,7 +35,8 @@ Environment (same names as z5ii_qemu_ui.py where they overlap):
   Z5II_LIVEVIEW_NAND   NAND image (default: nand.img)
   Z5II_LIVEVIEW_RAW    NZ9RAW1 Bayer file (default: bars.raw)
   Z5II_LIVEVIEW_PORT   GDB stub TCP port (default: 12559)
-  Z5II_LIVEVIEW_SLEEP  seconds to allow frames after enabling timing (8)
+  Z5II_LIVEVIEW_SLEEP  seconds to wait for normal-boot frames (8)
+  Z5II_LIVEVIEW_DRIVE  set to 1 to inject the optional event sequence
 """
 import json
 import os
@@ -51,6 +59,7 @@ NAND = os.environ.get("Z5II_LIVEVIEW_NAND", "nand.img")
 RAW = os.environ.get("Z5II_LIVEVIEW_RAW", "bars.raw")
 PORT = int(os.environ.get("Z5II_LIVEVIEW_PORT", "12559"))
 SLEEP = float(os.environ.get("Z5II_LIVEVIEW_SLEEP", "8"))
+DRIVE = os.environ.get("Z5II_LIVEVIEW_DRIVE", "") not in ("", "0")
 
 IDLE = 0x40189A9C
 SUB_4E11E74 = 0x40F5BDFC
@@ -176,14 +185,13 @@ def main():
     machine = (
         f"nikon-z63,loader={os.path.join(FW, 'LOADER')}"
         f",mcu-image={os.path.join(FW, 'ex2270_010000.bi')}"
-        f",li-image={os.path.join(FW, 'li2270_0120i0.bi')}"
-        f",cpu3-entry=0xa07800000"
         f",snor-user={fw_path(SNOR)}"
         f",nand={fw_path(NAND)}"
         f",mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7"
         f",z9-capture=on,z9-capture-raw={raw}"
         f",z9-capture-props={Z9_PROPS}"
         f",mcu-capture-sync=on,liveview-ready=off,snor-user-save=off"
+        f",power-off=continue"
     )
     q = subprocess.Popen([
         QEMU, "-machine", machine, "-cpu", "cortex-a53", "-smp", "4,maxcpus=5",
@@ -193,6 +201,14 @@ def main():
         "-gdb", f"tcp::{port}",
         "-qmp", f"unix:{qmp},server=on,wait=off",
     ], stdout=qlog, stderr=subprocess.STDOUT)
+
+    def qmp_call(obj):
+        s, qc = qmp_connect(qmp)
+        r = qc(obj)
+        s.close()
+        if isinstance(r, dict) and "error" in r:
+            raise RuntimeError("qmp failed: " + repr(r))
+        return r
 
     def gdb(script, timeout=25):
         path = os.path.join(tmp, "gdb.cmd")
@@ -205,16 +221,20 @@ def main():
     def hijack(func, x0=None):
         setup = "set $x30 = 0x40189a9c\n" + (
             f"set $x0 = {x0:#x}\n" if x0 is not None else "") + f"set $pc = {func:#x}\n"
-        gdb(f"""set pagination off
+        # Stop the VM with QMP and write CPU0's registers while it is halted;
+        # no idle-breakpoint race is involved and it works even when CPU0 is
+        # parked in WFI.
+        qmp_call({"execute": "stop"})
+        try:
+            gdb(f"""set pagination off
 set confirm off
 target remote :{port}
-hbreak *{IDLE:#x}
-condition 1 $_thread == 1
-continue
-{setup}delete 1
-detach
+thread 1
+{setup}detach
 quit
 """)
+        finally:
+            qmp_call({"execute": "cont"})
 
     try:
         serial = os.path.join(tmp, "serial.log")
@@ -230,42 +250,42 @@ quit
             raise RuntimeError("firmware did not reach the Linux shell banner")
         time.sleep(2)
 
-        for m in MASKS:
-            if m == 0x40000:
-                hijack(CAPINIT)
-                time.sleep(0.8)
-            hijack(SUB_4E11E74, m)
-            time.sleep(0.6)
-        # Re-enable event1508 group 0 via the firmware's own driver method
-        # (capture init cleared it, leaving raw-pipeline's source clock off).
-        gdb(f"""set pagination off
+        if DRIVE:
+            for m in MASKS:
+                if m == 0x40000:
+                    hijack(CAPINIT)
+                    time.sleep(0.8)
+                hijack(SUB_4E11E74, m)
+                time.sleep(0.6)
+            # Re-enable event1508 group 0 via the firmware's own driver method
+            # (capture init cleared it, leaving raw-pipeline's source clock off).
+            qmp_call({"execute": "stop"})
+            try:
+                gdb(f"""set pagination off
 set confirm off
 target remote :{port}
-hbreak *{IDLE:#x}
-condition 1 $_thread == 1
-continue
+thread 1
 set $x0 = *(unsigned long*){EVENT1508_OBJ:#x}
 set $x1 = 0x8000
 set $x2 = 0
 set $x30 = {IDLE:#x}
 set $pc = {EVENT1508_ENABLE:#x}
-delete 1
 detach
 quit
 """)
-        time.sleep(SLEEP)
+            finally:
+                qmp_call({"execute": "cont"})
 
-        sock, qcmd = qmp_connect(qmp)
         state = None
-        for _ in range(20):
-            r = qcmd({"execute": "qom-get", "arguments": {
+        deadline = time.time() + SLEEP
+        while time.time() < deadline:
+            r = qmp_call({"execute": "qom-get", "arguments": {
                 "path": "/machine/z9lab", "property": "raw-pipeline-state"}})
             if r and "return" in r:
                 state = json.loads(r["return"])
                 if state.get("frames", 0) > 0:
                     break
             time.sleep(0.5)
-        sock.close()
         if not state:
             raise RuntimeError("could not read raw-pipeline-state")
         print("raw-pipeline: frames=%d bytes=%d rejects=%d batches=%d" % (

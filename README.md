@@ -11,16 +11,16 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     71 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     75 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0071 are the Z5II bring-up, display,
-hand-off, live-view-state, tool, SNOR write-back, live-view/save and real-MCU
-key patches. The commands below run from the
+from the Z 6III project. Patches 0062-0075 are the Z5II bring-up, display,
+hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
+key, RTOS CPU3 handoff and normal power-off patches. The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -30,22 +30,26 @@ scripts also run from this repository's copy when `Z5II_FW` and
 - **Boot.** The Z5II RTOS starts on CPUs 0-2 and runs without unmodelled
   accesses. The real `ex2270` body MCU image runs on the fifth CPU.
 - **Linux hand-off.** The RTOS copies the LI members (kernel, device tree,
-  initramfs) out of the SNOR_USER window, then hands CPU3 to Linux 4.14.313.
-  Before the hand-off QEMU patches the RTOS-loaded device tree with the
-  initramfs range and removes the UART's `console` property, giving the
-  firmware's own exception reporter and a BusyBox shell on UART0.
+  initramfs) out of the SNOR_USER window and releases CPU3 itself through the
+  release controller (mailbox entry `0x40160000`, then the DRAM trampoline to
+  `0xA07800000`). No `li-image=`/`cpu3-entry=` stand-in is needed. While CPU3
+  waits on GPIO bank 4 bit 0 (`0x0d151404`), QEMU patches the RTOS-loaded
+  device tree with the initramfs range, removes the UART's `console` property
+  and moves CPU3's PPIs to Group 1 Non-secure, giving the firmware's own
+  exception reporter and a BusyBox shell on UART0.
 - **NAND provisioning.** `z5ii-tools/nand_provision.py` writes the LI NISI
   container into ANAND volume 0 with the firmware's own write routine
   `0x411590ec`, then lets the loader read it back.
 - **Display.** Display unit 1 output 1 drives a 1280x960 scanout. The 2D GFX
   engine renders the menu canvas and layer 0 is composed through YYUV+A with
   alpha. `scanout-dump=` writes the frame as a PPM about once a second.
-- **Menus and keys.** With the liveview-ready shim below, the firmware's own
-  APPLV MENU path opens the PHOTO SHOOTING MENU from a synthetic MENU key.
-  The reachable tabs (photo shooting, video recording, custom settings,
-  playback, setup and network) and their submenus render and respond.
-  On the tested boot, `center` opens a submenu and `ok` toggles the Focus
-  point checkbox in Playback display options and selects Slot 2 in the
+- **Menus and keys.** The firmware's own APPLV MENU path opens the PHOTO
+  SHOOTING MENU from a MENU key on the normal boot; the old
+  `liveview-ready` readiness shim is no longer required (and is off by
+  default). The reachable tabs (photo shooting, video recording, custom
+  settings, playback, setup and network) and their submenus render and
+  respond. On the tested boot, `center` opens a submenu and `ok` toggles the
+  Focus point checkbox in Playback display options and selects Slot 2 in the
   Dual-format recording PB slot list.
 - **Real body MCU keys.** With the real `ex2270` image, the `mcu-keys=`
   machine property (at startup, or `qom-set /machine mcu-keys` at run time)
@@ -67,60 +71,74 @@ scripts also run from this repository's copy when `Z5II_FW` and
   of the image for each run, as with `nand=`; set `snor-user-save=off` to
   keep the input read-only.
 - **Real live-view capture pipeline.** With record 0x63's minimal parameter
-  table (`snor_user_sensor_tables.py`) and the deterministic firmware event
-  sequence driven by `z5ii-tools/z5ii_liveview.py`, the Z5II firmware's own
-  live-view/capture path configures engines 151, 1518 and 1543 and makes the
-  z9lab raw pipeline produce real frames: the verified run reached 177 frames
-  and three outputs (`640x480` NV12, `1024x680` NV12, `1920x1080` NV16). The
-  tool drives the firmware frontend event bits, capture init and the
-  event1508 group-0 enable through GDB; it still consumes the synthetic
-  `NZ9RAW1` bars input, not a physical sensor.
-- **Declared liveview-ready state.** `-machine liveview-ready=on` (the
-  default) writes the five APPLV readiness words once when the Linux shell
-  banner reaches UART0. With it, MENU runs the firmware's own transition
-  path without GDB state pokes. Set `liveview-ready=off` to see the
-  unmodified register-level boot, where MENU does nothing. Setting `0x208C`
-  (storage `0xA03EB4D0C`) is already cleared to zero by the firmware's own
-  settings initialisation on this boot, so the shim does not write it.
-- **Settings persistence across restart.** The SNOR_USER write-back plus the
-  firmware DS task's settings-save event (`sub_4E9CADC(0)`: records plus the
-  power-down RAM dump) persists menu edits. Verified with the Dual-format
-  recording PB slot: edit it to Slot 2, trigger the DS save event with
-  `Z5II_UI_SAVE_DS=1`, exit and reboot with the same SNOR_USER image; the
-  Playback menu shows Slot 2. The Z5II power-down dump load PC `0x40c07cb4`
-  is accepted alongside the Z 6III `0x40c07914`, so the dump completes
-  without stopping on unmodeled sensor-interface words.
+  table (`snor_user_sensor_tables.py`) and the RTOS CPU3 hand-off path, the
+  normal boot starts live-view on its own: once the Linux shell banner is on
+  UART0 the Z5II firmware's own APPLV live-view/capture path has configured
+  engines 151, 1518 and 1543 and the z9lab raw pipeline is producing real
+  frames. A normal-boot run with the synthetic SNOR_USER reached 143–174
+  frames with three outputs (`640x480` NV12, `1280x852` NV12, `1920x1080`
+  NV16), reject count 0, with no GDB attached and no event injection.
+  `z5ii-tools/z5ii_liveview.py` now checks this normal-boot path by default;
+  `Z5II_LIVEVIEW_DRIVE=1` still allows the old deterministic GDB event
+  sequence (`sub_4E11E74`, capture init and event1508 enable) as a fallback.
+  The input is still the synthetic `NZ9RAW1` bars file, not a physical
+  sensor.
+- **Optional declared liveview-ready state.** Patch `0067`'s
+  `-machine liveview-ready=on` shim is off by default after patch `0074`.
+  It can still write the five APPLV readiness words once when the Linux shell
+  banner reaches UART0, but the normal RTOS boot and APPLV MENU/live-view path
+  no longer need it. Setting `0x208C` (storage `0xA03EB4D0C`) is already
+  cleared to zero by the firmware's own settings initialisation on this boot,
+  so the shim does not write it.
+- **Normal power-off and persistence.** The real body-MCU `power=off` path now
+  runs the complete shutdown state machine: the EXPEED saves settings and the
+  power-down RAM dump (`sub_4E9CADC`, `Z63_RAMDMP`), signals `SysC_Sus`,
+  completes the WaitShutdown phase workers, holds CPUs 1/2 in reset and runs
+  the WorkSRAM power-down (`pc=0x82012f0`), which drops the power-hold line
+  and shuts QEMU down (`Z63_POWER`; verified with `power-off=shutdown`,
+  QEMU exit 0, and the SNOR_USER image hash changing). The Z5II power-down
+  dump load PC `0x40c07cb4` is accepted alongside the Z 6III `0x40c07914`.
+  Menu edits persist across restart through the SNOR_USER write-back; the old
+  explicit DS save event remains available as `Z5II_UI_SAVE_DS=1`.
 
 ### What does not work yet
 
-- **Live-view still needs a driven event sequence, and the sensor data is
-  synthetic.** The `liveview-ready` shim remains required for the normal
-  MENU/app path, and live-view frames require the firmware event sequence in
-  `z5ii_liveview.py` rather than a normal boot. Record 0x63's parameter table
-  is a minimal declared fill, not recovered calibration, and the z9lab capture
-  models consume synthetic `NZ9RAW1` bars; the physical sensor protocol and
-  real calibration tables are not modeled or recovered.
-- **Still capture, playback, movie recording, card storage, USB, lens and
-  Wi-Fi/Bluetooth** are not brought up or validated on the Z5II. The shared
-  Z 6III models for those paths are in the tree but have not been adapted
-  to this body.
-- **MCU power-off and a few key names remain unvalidated.** The ex2270
-  firmware contains no FMPI2C1 base (`0x40006000`) and no `IoExpCyc` task,
-  so it never issues the Z 6III expander reads at `0x22`/`0x23`; its key
-  path is the GPIO matrix and direct pins modelled by patch `0071`.
-  `ss-up`/`ss-down`/`ss-left`/`ss-right` and `illuminate` are accepted by
-  `mcu-keys` but are no-ops because those switches are not present in this
-  body's switch tables. `power=off` produces a family2 route2 kind 1 report
-  whose byte 4 changes 1→0, which the EXPEED's `sub_4EAB2B4` parses into SW0
-  bit 9 (`0x200`), but the tested boot state does not reach the power-down
-  frame or drop the power-hold line.
+- **Live-view parameter data is synthetic.** Normal boot now starts the
+  firmware's own live-view path without GDB, but record 0x63's parameter
+  table is still a minimal declared fill, not recovered calibration. The
+  z9lab capture models consume synthetic `NZ9RAW1` bars; the physical sensor
+  protocol and real calibration tables are not modeled or recovered.
+- **Still capture, playback navigation, movie recording, card storage, USB,
+  lens and Wi-Fi/Bluetooth** are not fully brought up or validated on the
+  Z5II. The direct `play` key on the normal boot opens the playback screen
+  and changes the scanout; a deeper menu/playback navigation path was seen
+  reaching a GFX path draw into a YUV target (write `0x4604a001` at
+  `0x15540000`, `pc=0x04026ecc4`), which the GFX model currently refuses.
+  `-machine gfx-skip-unmodelled=on` lets exploratory runs pass such draws
+  without painting them. `mcu-keys=half`/`full` with `lens=on` reached the
+  shutter contacts but did not start a still capture (`engine15e2` jobs stayed
+  0), and `movie` did not enable video streaming; the shared Z 6III models for
+  these paths are in the tree but still need Z5II adaptation/validation.
+- **A few key names have no Z5II switch.** The ex2270 firmware contains no
+  FMPI2C1 base (`0x40006000`) and no `IoExpCyc` task, so it never issues the
+  Z 6III expander reads at `0x22`/`0x23`; its key path is the GPIO matrix and
+  direct pins modelled by patch `0071`. `ss-up`/`ss-down`/`ss-left`/
+  `ss-right` and `illuminate` are accepted by `mcu-keys` but are no-ops
+  because those switches are not present in this body's switch tables.
+  Dials, mode dial, photo/video lever and power switch are exposed as
+  `mcu-keys` controls (`dial-main`, `dial-sub`, `mode=`, `lever=`,
+  `power=on|off`). `power=off` now completes the full shutdown and power-down.
 - **SNOR_USER is synthetic.** The real factory parameter partition has not
   been read from a body. `snor_user_build.py` builds the bring-up image from
-  the firmware components, `snor_user_param_fix.py` zeroes two object-34 loop
-  counts, `snor_user_sensor_version.py` sets the Z5II sensor version field at
-  record 0x63 `+0x117014` to `11 00`, and `snor_user_sensor_tables.py` writes
-  the minimal record 0x63 selector/parameter table; these are diagnostic
-  inputs, not recovered calibration or per-unit data.
+  the firmware components; `snor_user_param_fix.py` applies three declared
+  synthetic unblocks (zero the object-34 loop counts, set `tpj` resource31
+  `+0x120` from `0xffffffff` to 1 for the CAPSEQ timeout path, and zero the
+  0x100-byte `vr` payload block at 0x46300100 that otherwise suppresses
+  normal-boot live-view); `snor_user_sensor_version.py` sets the Z5II sensor
+  version field at record 0x63 `+0x117014` to `11 00`; and
+  `snor_user_sensor_tables.py` writes the minimal record 0x63
+  selector/parameter table. These are diagnostic inputs, not recovered
+  calibration or per-unit data.
 - **Setting 0x208C** is an internal settings-manager item, not a raw
   live-view flag or a named menu setting: it lives in settings group 0x20
   (item 0x8C), has type 9 (u32), size 4, storage pointer `0xA03EB4D0C` and
@@ -133,9 +151,14 @@ scripts also run from this repository's copy when `Z5II_FW` and
   internal setting `0x0003` when internal `0x2725` is clear, combines it
   with `FuncReleaseButton` (`0x158D`), and stores state 1/2/4 in an object
   field. On a change, `sub_4E3710C` updates global `0xA03D20EB4` and
-  enables/disables feature flags 77/78 and event 40 when the value is 1.
-  UI/menu predicates (`sub_42449A0`, `sub_44F47F4`, `sub_456588C`) query it
-  as an internal gate. It also selects which switch-mapping table
+  drives the generic subscription/notification registry: `sub_4E5FB04` /
+  `sub_4E5FCE4` enable/disable entries 77 and 78 (`0x4D`/`0x4E`) in the list
+  at `0xA03D29398`, notifying callbacks with IDs `0x04080001..0x04080004`,
+  while `sub_4E5F470` / `sub_4E5F2D0` maintain event 40 across the three
+  lists at `0xA03D29328/0xA03D29340/0xA03D29358` and notify
+  `0x04080006`/`0x04080007` when the combined state changes. UI/menu
+  predicates (`sub_42449A0`, `sub_44F47F4`, `sub_456588C`) query it as an
+  internal gate. It also selects which switch-mapping table
   `sub_4BF0600` applies while building the remapped switch snapshot:
   `0xA0282BAD8` when clear (61 entries in nine banks) and `0xA0282E088`
   when set (81 entries), before posting event flag `0x200` on the switch
@@ -146,11 +169,11 @@ scripts also run from this repository's copy when `Z5II_FW` and
   knob. No writes to its storage were observed during boot or the tested menu
   paths, and the `liveview-ready` shim does not write it; what product feature
   the 77/78 gates name is still not recovered.
-- **Menu edits still need an explicit save trigger in this emulation.** A
-  menu change alone does not reach the firmware's save path before QEMU is
-  terminated. Use `Z5II_UI_SAVE_DS=1` (DS task event flag `0x1000`) after the
-  edit; normal power-off/standby triggering through the real body MCU has not
-  yet been validated.
+- **Menu edits save on real power-off or via the explicit DS event.** A menu
+  change alone still waits for the firmware's save trigger; either turn the
+  body MCU power switch off (`mcu-keys=power=off`, now the full power-off path)
+  or use `Z5II_UI_SAVE_DS=1` (DS task event flag `0x1000`) to trigger
+  `sub_4E9CADC(0)` without shutting the machine down.
 
 The machine follows one rule: an access that no model claims stops the VM and
 prints the PC. It never returns an invented value. `-action shutdown=pause`
@@ -167,8 +190,8 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. Applying the 71-patch series
-gives tree `5bd72cd4`, which builds from scratch with the commands above.
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 75-patch series builds
+with the commands above.
 
 `--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
 the SDK no longer has `PGTask_t` (macOS 27); the machine does not use that
@@ -213,26 +236,31 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
       --tpj _tpj01_0210.bin --vr vr2270_010000.bi --out snor_user_raw.bin
   # snor_user_raw.bin sha256: c713102775d642963021c9db210711827b9d1f40f1a2b831bf137b528923111f
   python3 z5ii-tools/snor_user_param_fix.py snor_user_raw.bin snor_user_tmp.bin
-  # snor_user_tmp.bin sha256: 62e4cd9e190740addf8b4d2f5afe455df6c2fff5707d02218579954208433181
+  # snor_user_tmp.bin sha256: 87b221f96e0ce43603f73f7173229405853b4c8b856fcc3c931f4fbd1623f336
   python3 z5ii-tools/snor_user_sensor_version.py snor_user_tmp.bin snor_user_ver.bin
-  # snor_user_ver.bin sha256: 35cea8fb3bb420b40704752fac705e04d37cabc0467a5c050d7c1bbeddb54b36
+  # snor_user_ver.bin sha256: 55721da452ee0df7e8e05d0d25de0c2e22e21b29546d5a0f81a7d03713db0cab
   python3 z5ii-tools/snor_user_sensor_tables.py snor_user_ver.bin snor_user.bin
-  # snor_user.bin     sha256: e619df0988bfa21b336cbf54c5266fc3c9f67136b1f8bc64fb35d6a206cdb653
+  # snor_user.bin     sha256: f05b69826d4ca0b5e1fb4c6737b9379a3de648e820e330a4142b3485ccac5ca1
   ```
 
   The builder lays out the ENDM subpartition sentinels, `_tpj01_0210.bin` at
   0x462e0000, `vr` at 0x46300000, the kernel at 0x46400000, the selected
   device tree at 0x469e0000 and the initramfs at 0x46a00000. The parameter
-  fix zeroes 12 bytes at `0x462edb2c..0x462edb37`; without it the RTOS's
-  config builder treats `0xffffffff` as a loop count and wipes DRAM. The
-  sensor version fix writes `11 00` at record 0x63 `+0x117014`, matching the
-  Z5II check at runtime `0x41146D70` (the Z 6III `+0x117ab4` field is not
-  read by this firmware) and clearing the capture-path error dialog.
-  `snor_user_sensor_tables.py` fills the minimal record 0x63 live-view table
-  (selector bytes at `+0x10EAB0` all point at entry 1 at `+0x10EAD0`, with
-  size 1024 and mode 0); the live-view config reader at runtime `0x41147D88`
-  faults when that selector is zero. A real per-unit SNOR_USER dump from a
-  camera would replace the synthetic image.
+  fix now applies three declared synthetic unblocks: it zeroes 12 bytes at
+  `0x462edb2c..0x462edb37` (without it the RTOS's config builder treats
+  `0xffffffff` as a loop count and wipes DRAM); sets `tpj` resource31
+  `+0x120` at `0x462ebd20` from `0xffffffff` to 1 (otherwise the CAPSEQ
+  timeout completion never arrives and normal shutdown stalls); and zeroes
+  the 0x100-byte `vr` payload block at `0x46300100..0x463001ff` (with those
+  opaque bytes present the RTOS boots but normal-boot live-view produces 0
+  frames). The sensor version fix writes `11 00` at record 0x63 `+0x117014`,
+  matching the Z5II check at runtime `0x41146D70` (the Z 6III `+0x117ab4`
+  field is not read by this firmware) and clearing the capture-path error
+  dialog. `snor_user_sensor_tables.py` fills the minimal record 0x63
+  live-view table (selector bytes at `+0x10EAB0` all point at entry 1 at
+  `+0x10EAD0`, with size 1024 and mode 0); the live-view config reader at
+  runtime `0x41147D88` faults when that selector is zero. A real per-unit
+  SNOR_USER dump from a camera would replace the synthetic image.
   Give each run its own copy: with `snor-user-save=on` (default) the
   firmware's settings-journal writes are written back to this file.
 
@@ -256,19 +284,25 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
 FW=/path/to/z5ii-fw
 cp "$FW/nand.img" "$FW/run-nand.img"
 build/qemu-system-aarch64 -name z5ii \
-  -machine "nikon-z63,loader=$FW/LOADER,mcu-image=$FW/ex2270_010000.bi,li-image=$FW/li2270_0120i0.bi,cpu3-entry=0xa07800000,snor-user=$FW/snor_user.bin,nand=$FW/run-nand.img,mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7,scanout-dump=frame.ppm" \
+  -machine "nikon-z63,loader=$FW/LOADER,mcu-image=$FW/ex2270_010000.bi,snor-user=$FW/snor_user.bin,nand=$FW/run-nand.img,mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7,scanout-dump=frame.ppm" \
   -cpu cortex-a53 -smp 4,maxcpus=5 -bios "$FW/eg2270_0120i0.bi" \
   -serial file:serial.log -display none
 ```
 
 - `-smp 4,maxcpus=5` is required with `mcu-image=`, because the M4 is the
   fifth CPU.
+- No `li-image=`/`cpu3-entry=` is needed on the Z5II: the RTOS releases CPU3
+  itself and the machine applies the boot-ROM dtb/PPI fixup while CPU3 waits
+  on GPIO bank 4 bit 0. The old stand-in remains available for older boots.
 - The serial log carries the RTOS exception reporter and the Linux boot log,
-  ending at the BusyBox shell banner. `liveview-ready` fires once on that
-  banner, after the GUI has settled.
+  ending at the BusyBox shell banner. Normal boot reaches the APPLV menu and
+  live-view path on its own; the optional `liveview-ready=on` shim is off by
+  default (patch `0074`).
 - `scanout-dump=` writes the screen as a PPM about once a second.
-- Add `,liveview-ready=off` to the machine options to disable the declared
-  ready-state shim.
+- `power-off=shutdown` is the default: `mcu-keys=power=off` runs the full
+  firmware save/RAMDMP/WaitShutdown path and drops the power-hold line, after
+  which QEMU exits. Use `,power-off=continue` to keep the VM alive for
+  inspection.
 - SNOR_USER write-back is on by default (`snor-user-save=on`); add
   `,snor-user-save=off` to keep the `snor-user=` image unchanged.
 - `qemu-system-aarch64 -machine nikon-z63,help` lists every machine option
@@ -348,8 +382,9 @@ Z5II_FW="$FW" Z5II_UI_NATURAL=1 Z5II_UI_SNOR=persist_snor.bin \
 
 ### Live-view pipeline check
 
-`z5ii-tools/z5ii_liveview.py` runs the firmware's live-view/capture sequence
-and asserts that the z9lab raw pipeline produced frames:
+`z5ii-tools/z5ii_liveview.py` boots the real RTOS CPU3 hand-off path and
+asserts that the z9lab raw pipeline produced frames on a normal boot, with no
+GDB attached:
 
 ```sh
 cp snor_user.bin lv_snor.bin
@@ -358,12 +393,15 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
     python3 z5ii-tools/z5ii_liveview.py
 ```
 
-A successful run prints `frames=...` (verified: `frames=177 bytes=1000488960
-rejects=0 batches=44`) and three output planes (`640x480` NV12, `1024x680`
-NV12, `1920x1080` NV16). If `bars.raw` is absent the tool writes a synthetic
-`NZ9RAW1` test pattern; `snor-user-save=off` keeps the SNOR image unchanged.
-The tool drives the firmware handlers with GDB (`sub_4E11E74` event bits,
-`sub_4EC731C` capture init and the event1508 driver enable at `0x40C2BE2C`).
+A successful normal-boot run prints `frames=...` (verified with the synthetic
+`snor_user.bin` above: 115 frames, `rejects=0`, 28 batches) and three output
+planes (`640x480` NV12, `1280x852` NV12, `1920x1080` NV16). If `bars.raw` is
+absent the tool writes a synthetic `NZ9RAW1` test pattern; `snor-user-save=off`
+keeps the SNOR image unchanged. Set `Z5II_LIVEVIEW_DRIVE=1` to optionally run
+the older deterministic GDB event sequence (`sub_4E11E74` event bits,
+`sub_4EC731C` capture init and the event1508 driver enable at `0x40C2BE2C`);
+that sequence now uses QMP `stop`/`cont` plus GDB register writes instead of
+the unreliable idle-breakpoint race.
 
 ## Inside the patches
 
@@ -395,6 +433,17 @@ The tool drives the firmware handlers with GDB (`sub_4E11E74` event bits,
   active-low GPIO matrix (`PF2..PF6` row selects, `PF7..PF12` columns) are
   wired to the modelled STM32 pins when an `ex2270` image is selected, so the
   real body MCU scans them and emits family2 kind 1 key reports.
+- Patch `0072` lets the RTOS release CPU3 through its own mailbox/trampoline
+  path: while CPU3 waits on GPIO bank 4 bit 0, the machine patches the
+  RTOS-loaded dtb and moves CPU3's PPIs to Non-secure, completing the normal
+  Linux hand-off, loader task and full `power=off` shutdown/power-down path.
+- Patch `0073` updates `z5ii_liveview.py` to check the normal-boot live-view
+  path (with optional QMP-stop/GDB drive) and adds the `tpj` CAPSEQ and `vr`
+  payload unblocks to `snor_user_param_fix.py`.
+- Patch `0074` turns the declared `liveview-ready` shim off by default now
+  that normal boot reaches the APPLV menu/live-view path without it.
+- Patch `0075` moves `z5ii_qemu_ui.py` onto the RTOS CPU3 hand-off path with
+  `liveview-ready=off` and `power-off=continue`.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -412,6 +461,10 @@ The tool drives the firmware handlers with GDB (`sub_4E11E74` event bits,
 | 0069 | Z5II: write SNOR_USER settings journal changes back to the image file |
 | 0070 | Z5II: live-view sensor tables, power-down dump PC and save tools |
 | 0071 | Z5II: drive ex2270 MCU key matrix and direct GPIO buttons |
+| 0072 | Z5II: boot CPU3 through the RTOS hand-off and complete normal power-off |
+| 0073 | Z5II: normal-boot live-view check and TPJ/VR SNOR unblocks |
+| 0074 | Z5II: disable the declared liveview-ready shim by default |
+| 0075 | Z5II: run the UI tool on the RTOS CPU3 hand-off path |
 
 ## Acknowledgements
 

@@ -1,0 +1,132 @@
+From 5f0fff1281ca4b22405d2c08a47d90d39d634309 Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Mon, 21 Dec 2026 03:14:20 +0800
+Subject: [PATCH 72/73] Z5II: boot CPU3 through the RTOS hand-off and complete
+ normal power-off
+
+---
+ hw/arm/nikon-z63.c | 59 ++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 55 insertions(+), 4 deletions(-)
+
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 6440b4c..c3aa218 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -694,6 +694,14 @@ typedef struct NikonZ63State {
+      * reset instead of leaving it for the RTOS's release controller. See
+      * the comment in z63_init. */
+     uint64_t cpu3_entry;
++    /* Bookkeeping for the two CPU3 boot paths. li-image + cpu3-entry uses
++     * z63_cpu3_handoff (pending until the stand-in runs, then done). When
++     * the RTOS releases CPU3 itself, neither is set; its boot path parks
++     * on GPIO bank 4 bit 0 and the wake write applies the missing boot-ROM
++     * dtb/interrupt fixup exactly once (cpu3_fw_boot_prepared). */
++    bool cpu3_handoff_pending;
++    bool cpu3_handoff_done;
++    bool cpu3_fw_boot_prepared;
+ 
+     MemoryRegion dma_region[Z63_DMA_BANKS];
+     Z63DmaBank dma_bank[Z63_DMA_BANKS];
+@@ -2285,6 +2293,10 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
+  */
+ #define Z63_POWER_HOLD_WORD     0x00c   /* port 3 */
+ #define Z63_POWER_HOLD_BIT      (1u << 11)
++/* CPU3 wake word: GPIO bank 4 word 1 (0x0d151404), bit 0.  The RTOS CPU3
++ * boot path writes 0x10001 here from WorkSRAM to release the parked CPU3. */
++#define Z63_CPU3_WAKE_WORD      0x404
++#define Z63_CPU3_WAKE_BIT       (1u << 0)
+ 
+ static void z63_power_hold_dropped(NikonZ63State *s)
+ {
+@@ -2354,6 +2366,9 @@ static const Z63I2cEndpoint z63_bus_endpoint = {
+     .stop = z63_bus_stop,
+ };
+ 
++static bool z63_li_patch_rtos_dtb(uint64_t *pdtb);
++static void z63_gic_release_ppis_to_nonsecure(unsigned cpu);
++
+ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+                            unsigned size)
+ {
+@@ -2379,6 +2394,34 @@ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+     if (addr < 0x100 && !(addr % 4)) {
+         z63_wires_drive_mcu(s, addr / 4, *config);
+     }
++    /*
++     * The RTOS releases CPU3 itself (mailbox entry 0x40160000). Its boot
++     * path then waits in WorkSRAM for GPIO bank 4 bit 0 to go high before
++     * clearing the loader flag and entering Linux at 0xA07800000. On the
++     * body the mask-ROM/bootloader stage fixes the RTOS-loaded dtb (adds
++     * linux,initrd-start/end and removes the nkj-uart console="disabled"
++     * property) and moves CPU3's SGIs/PPIs to Group 1 Non-secure. Apply
++     * both here, while CPU3 is still parked on that bit, so the wake store
++     * and the following SEV cannot race the kernel's first dtb read.
++     */
++    if (!s->cpu3_handoff_pending && !s->cpu3_handoff_done &&
++        !s->cpu3_fw_boot_prepared &&
++        addr == Z63_CPU3_WAKE_WORD && (mask & Z63_CPU3_WAKE_BIT) &&
++        (value & Z63_CPU3_WAKE_BIT)) {
++        uint64_t dtb = 0;
++
++        if (z63_li_patch_rtos_dtb(&dtb)) {
++            s->li_dtb_addr = dtb;
++            error_report("Z63_CPU3_BOOT: patched the RTOS-loaded dtb while "
++                         "CPU3 waited on GPIO bank 4 bit 0 -- the boot-ROM "
++                         "dtb fixup is a labelled stand-in");
++        } else {
++            error_report("Z63_CPU3_BOOT: could not patch the RTOS-loaded "
++                         "dtb before CPU3 enters Linux");
++        }
++        z63_gic_release_ppis_to_nonsecure(3);
++        s->cpu3_fw_boot_prepared = true;
++    }
+     if (addr == Z63_AUDIO_CS_PORT * 4) {
+         z63_audio_cs(&s->audio, *config);
+     }
+@@ -4089,6 +4132,9 @@ static void z63_cpu3_handoff_on_cpu(CPUState *cs, run_on_cpu_data data)
+ 
+     uint64_t dtb = s->li_dtb_addr;
+ 
++    s->cpu3_handoff_pending = false;
++    s->cpu3_handoff_done = true;
++
+     if (z63_li_patch_rtos_dtb(&dtb)) {
+         s->li_dtb_addr = dtb;
+     }
+@@ -4121,6 +4167,7 @@ static void z63_cpu3_handoff_on_cpu(CPUState *cs, run_on_cpu_data data)
+ 
+ static void z63_cpu3_handoff(NikonZ63State *s, int num_cpu)
+ {
++    s->cpu3_handoff_pending = true;
+     async_run_on_cpu(CPU(s->cpu[3]), z63_cpu3_handoff_on_cpu,
+                      RUN_ON_CPU_HOST_PTR(s));
+     (void)num_cpu;
+@@ -4199,6 +4246,7 @@ static void z63_machine_reset(MachineState *machine, ResetType type)
+         s->li_wait_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                         z63_li_wait_tick, s);
+     }
++    s->cpu3_handoff_pending = true;
+     error_report("Z63_LI_BOOT: holding CPU3 until the RTOS publishes "
+                  "share_mem's directory at 0x%09" PRIx64 ". Linux reaches "
+                  "userspace in about 3 s and the emulated RTOS needs far "
+@@ -6867,10 +6915,13 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+                               z63_prop_get_cpu3_entry,
+                               z63_prop_set_cpu3_entry, NULL, NULL);
+     object_class_property_set_description(oc, "cpu3-entry",
+-        "Hand CPU3 to the LI payload at reset with this entry point, "
+-        "instead of leaving it for the RTOS's release controller. The RTOS "
+-        "never releases CPU3 on its own, so this is the only way it runs. "
+-        "A labelled stand-in for the boot ROM's RTOS->Linux hand-off, not "
++        "Optional stand-in: hand CPU3 to the LI payload with this entry "
++        "point instead of waiting for the RTOS's release controller. On "
++        "the Z5II firmware the RTOS releases CPU3 itself (mailbox entry "
++        "0x40160000, then the DRAM trampoline to 0xA07800000); leave this "
++        "0 to use that real path. With it set, CPU3 starts early at this "
++        "address and the firmware release is logged and left alone. A "
++        "labelled stand-in for the boot ROM's RTOS->Linux hand-off, not "
+         "a model of the ROM. Off (0) by default.");
+ }
+ 
+-- 
+2.53.0
+

@@ -38,9 +38,12 @@ The frame is injected through the firmware's MCU family2 route2 handler
 0x40ff69c8.  Each tap holds the key until the firmware reaches the APPLV or
 APPMENU key-decode point, waits for that thread to return to idle, then
 releases it, so one tap always yields exactly one decoded key event.
-The QEMU machine's liveview-ready shim (on by default) supplies the APPLV
-live-view readiness words, so with Z5II_UI_NATURAL=1 the synthetic MENU key
-runs the firmware's own SCRTRANS/app switch without any GDB state pokes.
+The machine now boots through the RTOS's own CPU3 hand-off path and its
+normal APPLV MENU/live-view path no longer needs the old liveview-ready shim
+(which is off by default), so Z5II_UI_NATURAL=1 opens the menu from the
+firmware's own transition path. The tool still leaves the optional GDB
+SCRTRANS fallback for older boots, and uses `power-off=continue` so an
+exploratory key sequence does not terminate the VM before screenshots.
 """
 import hashlib
 import os
@@ -110,11 +113,10 @@ def main():
     machine = (
         f"nikon-z63,loader={os.path.join(FW, 'LOADER')}"
         f",mcu-image={os.path.join(FW, 'ex2270_010000.bi')}"
-        f",li-image={os.path.join(FW, 'li2270_0120i0.bi')}"
-        f",cpu3-entry=0xa07800000"
         f",snor-user={fw_path(SNOR)}"
         f",nand={fw_path(NAND)}"
         f",mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7"
+        f",liveview-ready=off,power-off=continue"
         f",scanout-dump={PPM}{MACHINE_EXTRA}"
     )
     qemu = subprocess.Popen([

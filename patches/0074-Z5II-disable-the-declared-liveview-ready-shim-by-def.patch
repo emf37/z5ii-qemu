@@ -1,0 +1,37 @@
+From 10c006a73051d0626e774ec5ab38eb0f64edc49f Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Mon, 21 Dec 2026 03:16:10 +0800
+Subject: [PATCH] Z5II: disable the declared liveview-ready shim by default
+
+---
+ hw/arm/nikon-z63.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index c3aa218..306460b 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -5696,7 +5696,7 @@ static void z63_machine_instance_init(Object *obj)
+     s->image_in_dram = true;   /* what the loader does on the body */
+     s->li_wait_ipc = true;     /* the RTOS boots first on the body */
+     s->noc_windows = true;     /* the loader's windows; nikon-z63-noc.h */
+-    s->liveview_ready_shim = true; /* declared live-view status shim */
++    s->liveview_ready_shim = false; /* optional declared live-view shim */
+     s->snor_user_save = true;      /* settings journal write-back */
+     s->mcu_peer = true;        /* nikon-z63-mcu.h */
+     /* The handshake wiring the two firmwares' own tables name (see
+@@ -6595,8 +6595,9 @@ static void z63_machine_class_init(ObjectClass *oc, const void *data)
+     object_class_property_set_description(oc, "liveview-ready",
+         "Declare the APPLV live-view readiness state (the APPLV live-view / "
+         "mode / transition flags) in DRAM when the Linux shell banner "
+-        "reaches UART0. Synthetic stand-in for the sensor capture path, on by "
+-        "default; set off to see the unmodified register-level boot.");
++        "reaches UART0. Optional synthetic stand-in kept for older boots; "
++        "off by default now that the RTOS boot and APPLV normal path run "
++        "without it.");
+     object_class_property_add_bool(oc, "noc-windows",
+                                    z63_prop_get_noc_windows,
+                                    z63_prop_set_noc_windows);
+-- 
+2.53.0
+

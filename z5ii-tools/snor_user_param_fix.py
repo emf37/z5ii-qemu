@@ -20,9 +20,27 @@ Background (measured 2026-12-17 on QEMU Z5II, eg2270_0120i0.bi):
   counts read 0.  The body's real factory parameter partition is still
   unknown (a real per-unit SNOR dump via SAPP nor-read would replace this).
 
+  A second synthetic unblock is needed for power-off/shutdown.  The `tpj`
+  file's 0xFF tail fills resource 31 (copied from `_tpj01_0210.bin` offset
+  0xBC00, length 0xE78, at 0x462E0000).  The word at resource +0x120
+  (0x462EBD20, SNOR offset 0x96BD20) is 0xFFFFFFFF in the unpatched image
+  and leaves the configuration sequencer completion / CAPSEQ timeout path
+  waiting forever; writing 1 lets normal shutdown reach the remaining
+  firmware save and power-down stages.  This is another declared synthetic
+  unblock, not recovered parameter data.
+
+  A third synthetic unblock lets the normal boot enter live-view.  The `vr`
+  component at 0x46300000 (SNOR offset 0x980000) has a 0x100-byte NikonBVR
+  header followed by payload; the next 0x100 bytes (0x46300100..0x463001ff,
+  SNOR offset 0x980100) are opaque data from `vr2270_010000.bi`.  With those
+  bytes present the RTOS boots but the z9lab raw pipeline reports frames=0;
+  zeroing that 0x100-byte block makes the normal APPLV live-view path run
+  without any GDB event injection (verified: 117 frames, 3 NV12/NV16
+  outputs).  This is a declared synthetic input fix, not recovered VR data.
+
   It is a diagnostic input, not recovered calibration.  Applied to the
   image from snor_user_build.py, the result is the 0x2680000-byte
-  SNOR_USER image the machine boots with (sha256 62e4cd9e...).
+  SNOR_USER image the machine boots with (sha256 recomputed below).
 """
 import hashlib
 import sys
@@ -31,6 +49,10 @@ from pathlib import Path
 SNOR_BASE = 0x45980000
 PATCH_BASE = 0x462E0000 + 0xDB00 + 0x2C   # object 34 fields +0x2c..+0x38
 PATCH_LEN = 12
+TPJ_CAPSEQ_ADDR = 0x462E0000 + 0xBC00 + 0x120  # resource 31 +0x120
+TPJ_CAPSEQ_VALUE = 1
+VR_LIVEVIEW_ADDR = 0x46300000 + 0x100          # vr payload after NikonBVR header
+VR_LIVEVIEW_LEN = 0x100
 
 
 def sha(p):
@@ -48,14 +70,25 @@ def main():
     off = PATCH_BASE - SNOR_BASE
     before = bytes(data[off:off + PATCH_LEN])
     data[off:off + PATCH_LEN] = b"\x00" * PATCH_LEN
-    dst.write_bytes(bytes(data))
     print("patched %#x..%#x: %s -> %s"
           % (PATCH_BASE, PATCH_BASE + PATCH_LEN - 1,
              before.hex(), "00" * PATCH_LEN))
+    cap_off = TPJ_CAPSEQ_ADDR - SNOR_BASE
+    cap_before = int.from_bytes(data[cap_off:cap_off + 4], "little")
+    data[cap_off:cap_off + 4] = TPJ_CAPSEQ_VALUE.to_bytes(4, "little")
+    print("patched %#x (tpj resource31 +0x120): 0x%08x -> 0x%08x"
+          % (TPJ_CAPSEQ_ADDR, cap_before, TPJ_CAPSEQ_VALUE))
+    vr_off = VR_LIVEVIEW_ADDR - SNOR_BASE
+    vr_before = bytes(data[vr_off:vr_off + VR_LIVEVIEW_LEN])
+    data[vr_off:vr_off + VR_LIVEVIEW_LEN] = b"\x00" * VR_LIVEVIEW_LEN
+    print("zeroed %#x..%#x (vr payload block; was %d nonzero bytes)"
+          % (VR_LIVEVIEW_ADDR, VR_LIVEVIEW_ADDR + VR_LIVEVIEW_LEN - 1,
+             sum(1 for b in vr_before if b)))
+    dst.write_bytes(bytes(data))
     print("in  sha256 %s" % sha(src))
     print("out sha256 %s" % sha(dst))
-    print("classification: synthetic unblock (zeroed object-34 loop counts), "
-          "not recovered calibration")
+    print("classification: synthetic unblock (object-34 counts, tpj CAPSEQ "
+          "field, vr payload block), not recovered calibration")
 
 
 if __name__ == "__main__":

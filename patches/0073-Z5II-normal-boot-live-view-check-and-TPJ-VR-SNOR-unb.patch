@@ -1,0 +1,265 @@
+From 8d3ad84902c1bc17de0df7c180fad20daddd15cc Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Mon, 21 Dec 2026 03:14:20 +0800
+Subject: [PATCH 73/73] Z5II: normal-boot live-view check and TPJ/VR SNOR
+ unblocks
+
+---
+ z5ii-tools/snor_user_param_fix.py | 41 ++++++++++++--
+ z5ii-tools/z5ii_liveview.py       | 90 +++++++++++++++++++------------
+ 2 files changed, 92 insertions(+), 39 deletions(-)
+
+diff --git a/z5ii-tools/snor_user_param_fix.py b/z5ii-tools/snor_user_param_fix.py
+index fd9369e..9f3eff0 100755
+--- a/z5ii-tools/snor_user_param_fix.py
++++ b/z5ii-tools/snor_user_param_fix.py
+@@ -20,9 +20,27 @@
+   counts read 0.  The body's real factory parameter partition is still
+   unknown (a real per-unit SNOR dump via SAPP nor-read would replace this).
+ 
++  A second synthetic unblock is needed for power-off/shutdown.  The `tpj`
++  file's 0xFF tail fills resource 31 (copied from `_tpj01_0210.bin` offset
++  0xBC00, length 0xE78, at 0x462E0000).  The word at resource +0x120
++  (0x462EBD20, SNOR offset 0x96BD20) is 0xFFFFFFFF in the unpatched image
++  and leaves the configuration sequencer completion / CAPSEQ timeout path
++  waiting forever; writing 1 lets normal shutdown reach the remaining
++  firmware save and power-down stages.  This is another declared synthetic
++  unblock, not recovered parameter data.
++
++  A third synthetic unblock lets the normal boot enter live-view.  The `vr`
++  component at 0x46300000 (SNOR offset 0x980000) has a 0x100-byte NikonBVR
++  header followed by payload; the next 0x100 bytes (0x46300100..0x463001ff,
++  SNOR offset 0x980100) are opaque data from `vr2270_010000.bi`.  With those
++  bytes present the RTOS boots but the z9lab raw pipeline reports frames=0;
++  zeroing that 0x100-byte block makes the normal APPLV live-view path run
++  without any GDB event injection (verified: 117 frames, 3 NV12/NV16
++  outputs).  This is a declared synthetic input fix, not recovered VR data.
++
+   It is a diagnostic input, not recovered calibration.  Applied to the
+   image from snor_user_build.py, the result is the 0x2680000-byte
+-  SNOR_USER image the machine boots with (sha256 62e4cd9e...).
++  SNOR_USER image the machine boots with (sha256 recomputed below).
+ """
+ import hashlib
+ import sys
+@@ -31,6 +49,10 @@
+ SNOR_BASE = 0x45980000
+ PATCH_BASE = 0x462E0000 + 0xDB00 + 0x2C   # object 34 fields +0x2c..+0x38
+ PATCH_LEN = 12
++TPJ_CAPSEQ_ADDR = 0x462E0000 + 0xBC00 + 0x120  # resource 31 +0x120
++TPJ_CAPSEQ_VALUE = 1
++VR_LIVEVIEW_ADDR = 0x46300000 + 0x100          # vr payload after NikonBVR header
++VR_LIVEVIEW_LEN = 0x100
+ 
+ 
+ def sha(p):
+@@ -48,14 +70,25 @@ def main():
+     off = PATCH_BASE - SNOR_BASE
+     before = bytes(data[off:off + PATCH_LEN])
+     data[off:off + PATCH_LEN] = b"\x00" * PATCH_LEN
+-    dst.write_bytes(bytes(data))
+     print("patched %#x..%#x: %s -> %s"
+           % (PATCH_BASE, PATCH_BASE + PATCH_LEN - 1,
+              before.hex(), "00" * PATCH_LEN))
++    cap_off = TPJ_CAPSEQ_ADDR - SNOR_BASE
++    cap_before = int.from_bytes(data[cap_off:cap_off + 4], "little")
++    data[cap_off:cap_off + 4] = TPJ_CAPSEQ_VALUE.to_bytes(4, "little")
++    print("patched %#x (tpj resource31 +0x120): 0x%08x -> 0x%08x"
++          % (TPJ_CAPSEQ_ADDR, cap_before, TPJ_CAPSEQ_VALUE))
++    vr_off = VR_LIVEVIEW_ADDR - SNOR_BASE
++    vr_before = bytes(data[vr_off:vr_off + VR_LIVEVIEW_LEN])
++    data[vr_off:vr_off + VR_LIVEVIEW_LEN] = b"\x00" * VR_LIVEVIEW_LEN
++    print("zeroed %#x..%#x (vr payload block; was %d nonzero bytes)"
++          % (VR_LIVEVIEW_ADDR, VR_LIVEVIEW_ADDR + VR_LIVEVIEW_LEN - 1,
++             sum(1 for b in vr_before if b)))
++    dst.write_bytes(bytes(data))
+     print("in  sha256 %s" % sha(src))
+     print("out sha256 %s" % sha(dst))
+-    print("classification: synthetic unblock (zeroed object-34 loop counts), "
+-          "not recovered calibration")
++    print("classification: synthetic unblock (object-34 counts, tpj CAPSEQ "
++          "field, vr payload block), not recovered calibration")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/z5ii-tools/z5ii_liveview.py b/z5ii-tools/z5ii_liveview.py
+index 30b1fb7..018101d 100755
+--- a/z5ii-tools/z5ii_liveview.py
++++ b/z5ii-tools/z5ii_liveview.py
+@@ -1,9 +1,17 @@
+ #!/usr/bin/env python3
+ """Run the Z5II firmware's real live-view/capture pipeline in QEMU.
+ 
+-The normal register-level boot leaves the APPLV live-view state machine
+-waiting for frontend events.  This tool drives the firmware's own handlers
+-with the minimal deterministic sequence that reaches the Z 9 capture models:
++With the RTOS releasing CPU3 itself (no li-image/cpu3-entry stand-in), the
++normal boot starts live-view on its own: once the Linux shell banner is on
++UART0, the firmware's own APPLV/event1508 path is already driving engines
++151/1518/1543 and the z9lab raw pipeline is producing NV12/NV16 frames.
++This tool boots that real path, waits for the shell, then queries the QEMU
++z9lab raw-pipeline-state and requires non-zero frames with valid output
++planes.
++
++Optional deterministic drive (Z5II_LIVEVIEW_DRIVE=1): on kernels or boot
++states where APPLV does not auto-start, the tool can still inject the
++firmware frontend event sequence:
+ 
+   1. sub_4E11E74(1,2,4,0x40,8,0x10,0x20,0x80,0x40000) -- frontend event
+      bits; 0x40 builds the live-view config (sub_4E150C0) and creates the
+@@ -14,11 +22,10 @@
+   3. the firmware event1508 driver method at 0x40C2BE2C with
+      x1=0x8000, x2=0 re-enables group 0 after capture init cleared it.
+ 
+-It then queries the QEMU z9lab raw-pipeline-state and requires non-zero
+-frames with valid NV12/NV16 output planes.  Requires a SNOR_USER image with
+-the sensor version and minimal record 0x63 tables (snor_user_sensor_version.py
+-then snor_user_sensor_tables.py), a NAND image, and an NZ9RAW1 Bayer file
+-(generated with z63-tools/make_raw.py if absent).
++Requires a SNOR_USER image with the sensor version and minimal record 0x63
++tables (snor_user_sensor_version.py then snor_user_sensor_tables.py), a
++NAND image, and an NZ9RAW1 Bayer file (generated with z63-tools/make_raw.py
++if absent).
+ 
+ Environment (same names as z5ii_qemu_ui.py where they overlap):
+   Z5II_FW              firmware folder (default: ../z5ii-fw beside the QEMU tree)
+@@ -28,7 +35,8 @@
+   Z5II_LIVEVIEW_NAND   NAND image (default: nand.img)
+   Z5II_LIVEVIEW_RAW    NZ9RAW1 Bayer file (default: bars.raw)
+   Z5II_LIVEVIEW_PORT   GDB stub TCP port (default: 12559)
+-  Z5II_LIVEVIEW_SLEEP  seconds to allow frames after enabling timing (8)
++  Z5II_LIVEVIEW_SLEEP  seconds to wait for normal-boot frames (8)
++  Z5II_LIVEVIEW_DRIVE  set to 1 to inject the optional event sequence
+ """
+ import json
+ import os
+@@ -51,6 +59,7 @@
+ RAW = os.environ.get("Z5II_LIVEVIEW_RAW", "bars.raw")
+ PORT = int(os.environ.get("Z5II_LIVEVIEW_PORT", "12559"))
+ SLEEP = float(os.environ.get("Z5II_LIVEVIEW_SLEEP", "8"))
++DRIVE = os.environ.get("Z5II_LIVEVIEW_DRIVE", "") not in ("", "0")
+ 
+ IDLE = 0x40189A9C
+ SUB_4E11E74 = 0x40F5BDFC
+@@ -176,14 +185,13 @@ def main():
+     machine = (
+         f"nikon-z63,loader={os.path.join(FW, 'LOADER')}"
+         f",mcu-image={os.path.join(FW, 'ex2270_010000.bi')}"
+-        f",li-image={os.path.join(FW, 'li2270_0120i0.bi')}"
+-        f",cpu3-entry=0xa07800000"
+         f",snor-user={fw_path(SNOR)}"
+         f",nand={fw_path(NAND)}"
+         f",mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7"
+         f",z9-capture=on,z9-capture-raw={raw}"
+         f",z9-capture-props={Z9_PROPS}"
+         f",mcu-capture-sync=on,liveview-ready=off,snor-user-save=off"
++        f",power-off=continue"
+     )
+     q = subprocess.Popen([
+         QEMU, "-machine", machine, "-cpu", "cortex-a53", "-smp", "4,maxcpus=5",
+@@ -194,6 +202,14 @@ def main():
+         "-qmp", f"unix:{qmp},server=on,wait=off",
+     ], stdout=qlog, stderr=subprocess.STDOUT)
+ 
++    def qmp_call(obj):
++        s, qc = qmp_connect(qmp)
++        r = qc(obj)
++        s.close()
++        if isinstance(r, dict) and "error" in r:
++            raise RuntimeError("qmp failed: " + repr(r))
++        return r
++
+     def gdb(script, timeout=25):
+         path = os.path.join(tmp, "gdb.cmd")
+         open(path, "w").write(script)
+@@ -205,16 +221,20 @@ def gdb(script, timeout=25):
+     def hijack(func, x0=None):
+         setup = "set $x30 = 0x40189a9c\n" + (
+             f"set $x0 = {x0:#x}\n" if x0 is not None else "") + f"set $pc = {func:#x}\n"
+-        gdb(f"""set pagination off
++        # Stop the VM with QMP and write CPU0's registers while it is halted;
++        # no idle-breakpoint race is involved and it works even when CPU0 is
++        # parked in WFI.
++        qmp_call({"execute": "stop"})
++        try:
++            gdb(f"""set pagination off
+ set confirm off
+ target remote :{port}
+-hbreak *{IDLE:#x}
+-condition 1 $_thread == 1
+-continue
+-{setup}delete 1
+-detach
++thread 1
++{setup}detach
+ quit
+ """)
++        finally:
++            qmp_call({"execute": "cont"})
+ 
+     try:
+         serial = os.path.join(tmp, "serial.log")
+@@ -230,42 +250,42 @@ def hijack(func, x0=None):
+             raise RuntimeError("firmware did not reach the Linux shell banner")
+         time.sleep(2)
+ 
+-        for m in MASKS:
+-            if m == 0x40000:
+-                hijack(CAPINIT)
+-                time.sleep(0.8)
+-            hijack(SUB_4E11E74, m)
+-            time.sleep(0.6)
+-        # Re-enable event1508 group 0 via the firmware's own driver method
+-        # (capture init cleared it, leaving raw-pipeline's source clock off).
+-        gdb(f"""set pagination off
++        if DRIVE:
++            for m in MASKS:
++                if m == 0x40000:
++                    hijack(CAPINIT)
++                    time.sleep(0.8)
++                hijack(SUB_4E11E74, m)
++                time.sleep(0.6)
++            # Re-enable event1508 group 0 via the firmware's own driver method
++            # (capture init cleared it, leaving raw-pipeline's source clock off).
++            qmp_call({"execute": "stop"})
++            try:
++                gdb(f"""set pagination off
+ set confirm off
+ target remote :{port}
+-hbreak *{IDLE:#x}
+-condition 1 $_thread == 1
+-continue
++thread 1
+ set $x0 = *(unsigned long*){EVENT1508_OBJ:#x}
+ set $x1 = 0x8000
+ set $x2 = 0
+ set $x30 = {IDLE:#x}
+ set $pc = {EVENT1508_ENABLE:#x}
+-delete 1
+ detach
+ quit
+ """)
+-        time.sleep(SLEEP)
++            finally:
++                qmp_call({"execute": "cont"})
+ 
+-        sock, qcmd = qmp_connect(qmp)
+         state = None
+-        for _ in range(20):
+-            r = qcmd({"execute": "qom-get", "arguments": {
++        deadline = time.time() + SLEEP
++        while time.time() < deadline:
++            r = qmp_call({"execute": "qom-get", "arguments": {
+                 "path": "/machine/z9lab", "property": "raw-pipeline-state"}})
+             if r and "return" in r:
+                 state = json.loads(r["return"])
+                 if state.get("frames", 0) > 0:
+                     break
+             time.sleep(0.5)
+-        sock.close()
+         if not state:
+             raise RuntimeError("could not read raw-pipeline-state")
+         print("raw-pipeline: frames=%d bytes=%d rejects=%d batches=%d" % (
+-- 
+2.53.0
+
