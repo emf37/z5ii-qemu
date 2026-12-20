@@ -116,9 +116,17 @@ scripts also run from this repository's copy when `Z5II_FW` and
   field. On a change, `sub_4E3710C` updates global `0xA03D20EB4` and
   enables/disables feature flags 77/78 and event 40 when the value is 1.
   UI/menu predicates (`sub_42449A0`, `sub_44F47F4`, `sub_456588C`) query it
-  as an internal gate. No writes to its storage were observed during boot or
-  the tested menu paths, and the `liveview-ready` shim does not write it;
-  what product feature the 77/78 gates name is still not recovered.
+  as an internal gate. It also selects which switch-mapping table
+  `sub_4BF0600` applies while building the remapped switch snapshot:
+  `0xA0282BAD8` when clear (61 entries in nine banks) and `0xA0282E088`
+  when set (81 entries), before posting event flag `0x200` on the switch
+  event object `0xA033634B0`. Writing storage `0xA03EB4D0C` to 1 in a debugger
+  therefore changes the synthetic MENU key mapping (the unmodified menu key
+  stops opening the menu unless the menu transition is driven directly), which
+  matches an internal layout/capability selector rather than a plain live-view
+  knob. No writes to its storage were observed during boot or the tested menu
+  paths, and the `liveview-ready` shim does not write it; what product feature
+  the 77/78 gates name is still not recovered.
 - **Menu edits still need an explicit save trigger in this emulation.** A
   menu change alone does not reach the firmware's save path before QEMU is
   terminated. Use `Z5II_UI_SAVE_DS=1` (DS task event flag `0x1000`) after the
