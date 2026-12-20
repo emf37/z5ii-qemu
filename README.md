@@ -94,7 +94,14 @@ scripts also run from this repository's copy when `Z5II_FW` and
   to this body.
 - **The real MCU button path** has not been validated. Button input in this
   repository is the synthetic MCU family2 route2 frame injection used by
-  `z5ii_qemu_ui.py`.
+  `z5ii_qemu_ui.py`. With the Z5II `ex2270` MCU image, holding or releasing a
+  key through `mcu-keys` updates the modelled expander inputs but the MCU
+  firmware does not issue FMPI2C1 expander reads in the current run, so no
+  family2 key report follows. Direct MCU GPIO controls do reach the EXPEED:
+  `power=off` produces a second family2 route2 kind 1 report whose byte 4
+  changes 1→0, the EXPEED's `sub_4EAB2B4` parses it into SW0 bit 9
+  (`0x200`), but the tested boot state does not reach the power-down frame or
+  drop the power-hold line.
 - **SNOR_USER is synthetic.** The real factory parameter partition has not
   been read from a body. `snor_user_build.py` builds the bring-up image from
   the firmware components, `snor_user_param_fix.py` zeroes two object-34 loop
