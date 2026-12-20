@@ -4,21 +4,23 @@ Patches for QEMU 10.2.4 that add `nikon-z63`, the EXPEED 7 machine from the
 Z 6III project, brought up for a Nikon Z5II's own firmware. The Z5II's RTOS
 runs on three Cortex-A53 cores, Linux on the fourth, and the real ex2270 body
 MCU firmware runs beside them on a modelled Cortex-M4. The camera boots to its
-GUI, displays the shooting menus at 1280x960, and takes deterministic button
-taps injected by `z5ii-tools/z5ii_qemu_ui.py`.
+GUI, displays the shooting menus at 1280x960, accepts button presses through
+its real MCU key path (`mcu-keys=`), and takes deterministic synthetic button
+taps from `z5ii-tools/z5ii_qemu_ui.py`.
 
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     70 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     71 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0070 are the Z5II bring-up, display,
-hand-off, live-view-state, tool, SNOR write-back and live-view/save patches. The commands below run from the
+from the Z 6III project. Patches 0062-0071 are the Z5II bring-up, display,
+hand-off, live-view-state, tool, SNOR write-back, live-view/save and real-MCU
+key patches. The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -45,6 +47,16 @@ scripts also run from this repository's copy when `Z5II_FW` and
   On the tested boot, `center` opens a submenu and `ok` toggles the Focus
   point checkbox in Playback display options and selects Slot 2 in the
   Dual-format recording PB slot list.
+- **Real body MCU keys.** With the real `ex2270` image, the `mcu-keys=`
+  machine property (at startup, or `qom-set /machine mcu-keys` at run time)
+  drives the MCU's own key scan and the real MCU sends family2 kind 1 switch
+  reports to the EXPEED. Verified through that path: `menu` (`0x43`, opens
+  the shooting menu), `ok` (`0x4a`), `up`/`down`/`left`/`right`
+  (`0x24`/`0x25`/`0x23`/`0x22`), `iso` (`0x16`), `fn` (`0x3b`), `exp-comp`
+  (`0x15`), `half` (`0x07`), `af-on` (`0x1b`) and `play` (`0x44`). The
+  ex2270 key task does not poll the Z 6III FMPI2C1 expanders: it scans a 5x6
+  active-low GPIO matrix on PF2..PF6 rows and PF7..PF12 columns plus direct
+  active-low GPIO keys.
 - **Touch routing.** The Z5II firmware's touch probes on I2C bank 3
   (addresses `0x38` and `0x48`) are routed to the shared touch model.
 - **SNOR_USER write-back.** Erases and page programs issued through the
@@ -92,16 +104,16 @@ scripts also run from this repository's copy when `Z5II_FW` and
   Wi-Fi/Bluetooth** are not brought up or validated on the Z5II. The shared
   Z 6III models for those paths are in the tree but have not been adapted
   to this body.
-- **The real MCU button path** has not been validated. Button input in this
-  repository is the synthetic MCU family2 route2 frame injection used by
-  `z5ii_qemu_ui.py`. With the Z5II `ex2270` MCU image, holding or releasing a
-  key through `mcu-keys` updates the modelled expander inputs but the MCU
-  firmware does not issue FMPI2C1 expander reads in the current run, so no
-  family2 key report follows. Direct MCU GPIO controls do reach the EXPEED:
-  `power=off` produces a second family2 route2 kind 1 report whose byte 4
-  changes 1→0, the EXPEED's `sub_4EAB2B4` parses it into SW0 bit 9
-  (`0x200`), but the tested boot state does not reach the power-down frame or
-  drop the power-hold line.
+- **MCU power-off and a few key names remain unvalidated.** The ex2270
+  firmware contains no FMPI2C1 base (`0x40006000`) and no `IoExpCyc` task,
+  so it never issues the Z 6III expander reads at `0x22`/`0x23`; its key
+  path is the GPIO matrix and direct pins modelled by patch `0071`.
+  `ss-up`/`ss-down`/`ss-left`/`ss-right` and `illuminate` are accepted by
+  `mcu-keys` but are no-ops because those switches are not present in this
+  body's switch tables. `power=off` produces a family2 route2 kind 1 report
+  whose byte 4 changes 1→0, which the EXPEED's `sub_4EAB2B4` parses into SW0
+  bit 9 (`0x200`), but the tested boot state does not reach the power-down
+  frame or drop the power-hold line.
 - **SNOR_USER is synthetic.** The real factory parameter partition has not
   been read from a body. `snor_user_build.py` builds the bring-up image from
   the firmware components, `snor_user_param_fix.py` zeroes two object-34 loop
@@ -155,8 +167,8 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. Applying the 70-patch series
-gives tree `01f5f83e`, which builds from scratch with the commands above.
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. Applying the 71-patch series
+gives tree `5bd72cd4`, which builds from scratch with the commands above.
 
 `--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
 the SDK no longer has `PGTask_t` (macOS 27); the machine does not use that
@@ -306,6 +318,16 @@ Environment variables:
 Run from this repository's copy by setting `Z5II_FW` and `Z5II_UI_QEMU` to
 the firmware folder and patched-tree binary.
 
+The real MCU key path uses the machine `mcu-keys` property instead of GDB
+injection. Supported Z5II names are `menu`, `ok`, `i`, `disp`, `play`, `up`,
+`down`, `left`, `right`, `release-mode`, `ss-center`, `delete`, `zoom-in`,
+`zoom-out`, `exp-comp`, `iso`, `picture-control`, `movie`, `fn`, `fn2`,
+`half`, `full` (also holds `half`), `af-on`, `fn-v` and `af-on-vpos`;
+`ss-up`/`ss-down`/`ss-left`/`ss-right` and `illuminate` are no-ops. For
+example, add `,mcu-keys=menu` to the `-machine` string to hold MENU at
+startup, or send QMP `qom-set /machine mcu-keys menu` and then
+`qom-set /machine mcu-keys ""` to press and release it at run time.
+
 Menu setting persistence across a restart (worked example, Dual-format PB
 slot):
 
@@ -369,6 +391,10 @@ The tool drives the firmware handlers with GDB (`sub_4E11E74` event bits,
   `z5ii_liveview.py`, accepts the Z5II power-down register-dump load PC
   `0x40c07cb4` alongside the Z 6III `0x40c07914` in `z63_ramdmp_load`, and
   adds `Z5II_UI_SAVE_DS=1` to trigger the firmware DS settings-save event.
+- Patch `0071` adds the Z5II `ex2270` key map: direct GPIO keys and the 5x6
+  active-low GPIO matrix (`PF2..PF6` row selects, `PF7..PF12` columns) are
+  wired to the modelled STM32 pins when an `ex2270` image is selected, so the
+  real body MCU scans them and emits family2 kind 1 key reports.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -385,6 +411,7 @@ The tool drives the firmware handlers with GDB (`sub_4E11E74` event bits,
 | 0068 | Z5II tools: UI driver, input provisioning and sensor version fix |
 | 0069 | Z5II: write SNOR_USER settings journal changes back to the image file |
 | 0070 | Z5II: live-view sensor tables, power-down dump PC and save tools |
+| 0071 | Z5II: drive ex2270 MCU key matrix and direct GPIO buttons |
 
 ## Acknowledgements
 

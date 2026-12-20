@@ -1,0 +1,265 @@
+From c21010521a7c87f6639ae0a823f160a64bf53f24 Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Sun, 20 Dec 2026 15:38:31 +0800
+Subject: [PATCH] Z5II: drive ex2270 MCU key matrix and direct GPIO buttons
+
+The ex2270 body MCU does not poll the Z 6III FMPI2C1 expanders (0x22/0x23):
+its flash has no 0x40006000 FMPI2C1 base and no IoExpCyc task. Instead its
+key task scans a 5x6 active-low GPIO matrix (rows PF2..PF6, columns
+PF7..PF12) plus direct active-low GPIO keys.
+
+Detect an ex2270 mcu-image and select the Z5II key map. Matrix cells set
+key_matrix[r][c], and z63_stm32_gpio_idr pulls the matching column input low
+while the firmware selects that row; direct keys drive PG1/PG13/PG2 (half,
+full, AF-ON) and PD11/PD2 (vertical function and AF-ON). Validated through
+the real MCU and EXPEED family2 kind 1 reports: menu 0x43, ok 0x4a,
+up/down/left/right 0x24/0x25/0x23/0x22, iso 0x16, fn 0x3b, exp-comp 0x15,
+half 0x07, af-on 0x1b and play 0x44; mcu-keys=menu opens the shooting
+menu.
+---
+ hw/arm/nikon-z63-mcukeys.h | 113 ++++++++++++++++++++++++++++++++-----
+ hw/arm/nikon-z63-stm32.h   |  18 ++++++
+ hw/arm/nikon-z63.c         |   1 +
+ 3 files changed, 119 insertions(+), 13 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-mcukeys.h b/hw/arm/nikon-z63-mcukeys.h
+index 2bac1bb..4f78dda 100644
+--- a/hw/arm/nikon-z63-mcukeys.h
++++ b/hw/arm/nikon-z63-mcukeys.h
+@@ -43,6 +43,8 @@ typedef struct Z63McuKey {
+     uint8_t expander;           /* I2C address, or 0 for a GPIO pin */
+     uint8_t port, bit;          /* GPIO port 0..10 and pin, or expander bit */
+     const char *also;           /* pressed with it ("full" holds "half") */
++    uint8_t kind;               /* 0: expander/GPIO, 1: Z5II key matrix, 2: none */
++    uint8_t row, col;           /* matrix cell, kind 1 */
+ } Z63McuKey;
+ 
+ static const Z63McuKey z63_mcu_key_map[] = {
+@@ -82,6 +84,54 @@ static const Z63McuKey z63_mcu_key_map[] = {
+     { "exp-comp",     0x22, 0, 12 },
+ };
+ 
++/* Z5II (ex2270 MCU image) button paths. The body scans a 5x6 GPIO matrix
++ * (row selects PF2..PF6 active low, columns PF7..PF12 active low; the
++ * firmware tables are in ex2270 flash) plus direct active-low GPIO pins.
++ * Cell -> EXPEED switch name was measured through family2 kind 1 reports:
++ * r0c0 PLAY, r0c1 I, r0c2 DISP, r0c3 MENU, r0c4 RELEASE_MODE, r1c4
++ * SS_CENTER, r2c0..c4 UP/DOWN/LEFT/RIGHT/OK, r3c1 DELETE, r3c2 ZOOM,
++ * r3c3 THUMBNAIL, r4c0 EXP_CORRECT, r4c1 ISO, r4c2 PICTURE_CONTROL,
++ * r4c3 MOVIE, r4c4 FUNCTION, r4c5 FN2. PG1/PG13/PG2 are RELEASE_HALF/
++ * RELEASE_ON/AF_ON; PD11 is FUNCTION_VPOS. */
++#define Z63_Z5II_MATRIX(n, r, c) { n, 0, 0, 0, NULL, 1, (r), (c) }
++#define Z63_Z5II_NOOP(n)         { n, 0, 0, 0, NULL, 2, 0, 0 }
++
++static const Z63McuKey z63_z5ii_key_map[] = {
++    /* direct GPIO, active low */
++    { "half",         0, 6, 1 },            /* PG1  RELEASE_HALF */
++    { "full",         0, 6, 13, "half" },   /* PG13 RELEASE_ON */
++    { "af-on",        0, 6, 2 },            /* PG2  AF_ON */
++    { "fn-v",         0, 3, 11 },           /* PD11 FUNCTION_VPOS */
++    { "af-on-vpos",   0, 3, 2 },            /* PD2  AF_ON_VPOS */
++    /* GPIO matrix cells */
++    Z63_Z5II_MATRIX("play",            0, 0),
++    Z63_Z5II_MATRIX("i",               0, 1),
++    Z63_Z5II_MATRIX("disp",            0, 2),
++    Z63_Z5II_MATRIX("menu",            0, 3),
++    Z63_Z5II_MATRIX("release-mode",    0, 4),
++    Z63_Z5II_MATRIX("ss-center",       1, 4),
++    Z63_Z5II_MATRIX("up",              2, 0),
++    Z63_Z5II_MATRIX("down",            2, 1),
++    Z63_Z5II_MATRIX("left",            2, 2),
++    Z63_Z5II_MATRIX("right",           2, 3),
++    Z63_Z5II_MATRIX("ok",              2, 4),
++    Z63_Z5II_MATRIX("delete",          3, 1),
++    Z63_Z5II_MATRIX("zoom-in",         3, 2),
++    Z63_Z5II_MATRIX("zoom-out",        3, 3),
++    Z63_Z5II_MATRIX("exp-comp",        4, 0),
++    Z63_Z5II_MATRIX("iso",             4, 1),
++    Z63_Z5II_MATRIX("picture-control", 4, 2),
++    Z63_Z5II_MATRIX("movie",           4, 3),
++    Z63_Z5II_MATRIX("fn",              4, 4),
++    Z63_Z5II_MATRIX("fn2",             4, 5),
++    /* names not present on this body's switch tables */
++    Z63_Z5II_NOOP("ss-down"),
++    Z63_Z5II_NOOP("ss-right"),
++    Z63_Z5II_NOOP("ss-up"),
++    Z63_Z5II_NOOP("ss-left"),
++    Z63_Z5II_NOOP("illuminate"),
++};
++
+ /* The GPIO inputs that must idle released: the keys above and the 10-pin
+  * remote's half/full press and Fn, and the vertical AF-ON. */
+ static const uint8_t z63_mcu_key_idle_pins[][2] = {
+@@ -91,18 +141,37 @@ static const uint8_t z63_mcu_key_idle_pins[][2] = {
+ 
+ static void z63_mcukey_drive(Z63Stm32 *m, const Z63McuKey *k, bool down)
+ {
+-    if (k->expander) {
++    if (k->kind == 1) {
++        if (k->row < 5 && k->col < 6) {
++            m->key_matrix[k->row][k->col] = down;
++        }
++    } else if (k->kind == 2) {
++        return;
++    } else if (k->expander) {
+         z63_stm32_expander_set(m, k->expander, k->bit, down);
+     } else {
+         z63_stm32_gpio_drive(&m->gpio[k->port], k->bit, !down);
+     }
+ }
+ 
+-static const Z63McuKey *z63_mcukey_find(const char *name)
++static const Z63McuKey *z63_mcukey_map(Z63Stm32 *m, size_t *n)
++{
++    if (m->key_z5ii) {
++        *n = ARRAY_SIZE(z63_z5ii_key_map);
++        return z63_z5ii_key_map;
++    }
++    *n = ARRAY_SIZE(z63_mcu_key_map);
++    return z63_mcu_key_map;
++}
++
++static const Z63McuKey *z63_mcukey_find(Z63Stm32 *m, const char *name)
+ {
+-    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+-        if (!strcmp(z63_mcu_key_map[i].name, name)) {
+-            return &z63_mcu_key_map[i];
++    size_t n;
++    const Z63McuKey *map = z63_mcukey_map(m, &n);
++
++    for (size_t i = 0; i < n; i++) {
++        if (!strcmp(map[i].name, name)) {
++            return &map[i];
+         }
+     }
+     return NULL;
+@@ -110,6 +179,7 @@ static const Z63McuKey *z63_mcukey_find(const char *name)
+ 
+ static void z63_mcukeys_init(Z63Stm32 *m)
+ {
++    memset(m->key_matrix, 0, sizeof(m->key_matrix));
+     for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_idle_pins); i++) {
+         z63_stm32_gpio_drive(&m->gpio[z63_mcu_key_idle_pins[i][0]],
+                              z63_mcu_key_idle_pins[i][1], 1);
+@@ -364,9 +434,15 @@ static bool z63_mcuin_token(Z63Stm32 *m, const char *token, bool apply,
+ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
+ {
+     g_auto(GStrv) names = g_strsplit_set(list ? list : "", ":,", -1);
+-    bool held[ARRAY_SIZE(z63_mcu_key_map)] = { false };
++    size_t nkeys;
++    const Z63McuKey *map = z63_mcukey_map(m, &nkeys);
++    bool held[64] = { false };
+     bool keys = !list || !*list;
+ 
++    if (nkeys > ARRAY_SIZE(held)) {
++        error_setg(errp, "mcu-keys: key map too large");
++        return false;
++    }
+     for (char **n = names; *n; n++) {
+         const Z63McuKey *k;
+ 
+@@ -380,14 +456,18 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
+             continue;
+         }
+         keys = true;
+-        k = z63_mcukey_find(*n);
++        k = z63_mcukey_find(m, *n);
+         if (!k) {
+             error_setg(errp, "mcu-keys: unknown key '%s'", *n);
+             return false;
+         }
+-        held[k - z63_mcu_key_map] = true;
++        held[k - map] = true;
+         if (k->also) {
+-            held[z63_mcukey_find(k->also) - z63_mcu_key_map] = true;
++            const Z63McuKey *a = z63_mcukey_find(m, k->also);
++
++            if (a) {
++                held[a - map] = true;
++            }
+         }
+     }
+     for (char **n = names; *n; n++) {
+@@ -399,8 +479,8 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
+         error_report("Z63_MCUKEYS: controls: %s", list);
+         return true;
+     }
+-    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+-        z63_mcukey_drive(m, &z63_mcu_key_map[i], held[i]);
++    for (size_t i = 0; i < nkeys; i++) {
++        z63_mcukey_drive(m, &map[i], held[i]);
+     }
+     error_report("Z63_MCUKEYS: held: %s", list && *list ? list : "(none)");
+     return true;
+@@ -459,11 +539,18 @@ static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
+ 
+     for (size_t i = 0; i < ARRAY_SIZE(map); i++) {
+         if (map[i].qcode == qcode) {
+-            const Z63McuKey *k = z63_mcukey_find(map[i].name);
++            const Z63McuKey *k = z63_mcukey_find(m, map[i].name);
+ 
++            if (!k) {
++                return;
++            }
+             z63_mcukey_drive(m, k, down);
+             if (k->also) {
+-                z63_mcukey_drive(m, z63_mcukey_find(k->also), down);
++                const Z63McuKey *a = z63_mcukey_find(m, k->also);
++
++                if (a) {
++                    z63_mcukey_drive(m, a, down);
++                }
+             }
+             return;
+         }
+diff --git a/hw/arm/nikon-z63-stm32.h b/hw/arm/nikon-z63-stm32.h
+index 7c699ba..14411db 100644
+--- a/hw/arm/nikon-z63-stm32.h
++++ b/hw/arm/nikon-z63-stm32.h
+@@ -160,6 +160,8 @@ struct Z63Stm32 {
+     bool flash_ignored_named;           /* the not-programming-mode write */
+ 
+     Z63Stm32Gpio gpio[Z63_STM32_GPIO_PORTS];
++    bool key_matrix[5][6];          /* Z5II GPIO key matrix pressed cells */
++    bool key_z5ii;                  /* ex2270 key layout selected */
+     STM32F2XXTimerState tim[4];         /* TIM2..TIM5, QEMU's model */
+     STM32F2XXTimerState tim_more[10];   /* TIM1, 8, 9-14, 6, 7 */
+     OrIRQState tim_or[2];               /* vectors 25 and 44 are shared */
+@@ -700,6 +702,22 @@ static uint16_t z63_stm32_gpio_idr(Z63Stm32Gpio *g)
+         }
+         v |= level << pin;
+     }
++    if (g->port == 5 && g->mcu) {
++        /* Z5II key matrix: PF2..PF6 are the active-low row selects and
++         * PF7..PF12 the active-low columns. A closed key pulls its column
++         * low while its row is selected. */
++        for (unsigned r = 0; r < 5; r++) {
++            unsigned rp = r + 2;
++            if (((g->moder >> (2 * rp)) & 3) == 1 &&
++                !(g->odr & (1u << rp))) {
++                for (unsigned c = 0; c < 6; c++) {
++                    if (g->mcu->key_matrix[r][c]) {
++                        v &= ~(1u << (7 + c));
++                    }
++                }
++            }
++        }
++    }
+     return v;
+ }
+ 
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 6b2c689..6440b4c 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -5209,6 +5209,7 @@ static void z63_init(MachineState *machine)
+     if (s->mcu_image) {
+         z63_stm32_init(&s->real_mcu, OBJECT(machine), s->mcu_image, NULL,
+                        &error_fatal);
++        s->real_mcu.key_z5ii = strstr(s->mcu_image, "ex2270") != NULL;
+         s->real_mcu_built = true;
+         /* -machine mcu-capture-sync=on was written for the synthetic peer's
+          * Z63Mcu; the real MCU has no capture-sync wire modelled (nikon-
+-- 
+2.53.0
+
