@@ -11,16 +11,17 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     75 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     78 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0075 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0078 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
-key, RTOS CPU3 handoff and normal power-off patches. The commands below run from the
+key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint and
+still-capture front-request patches. The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -51,6 +52,11 @@ scripts also run from this repository's copy when `Z5II_FW` and
   respond. On the tested boot, `center` opens a submenu and `ok` toggles the
   Focus point checkbox in Playback display options and selects Slot 2 in the
   Dual-format recording PB slot list.
+- **Playback YUV path.** Deep navigation into playback
+  (`menu → down → down → ok → right → right → center → play`) reaches the
+  GFX draw committed by `0x4604a001` into a YUV target. Patch `0077`
+  implements that black-alpha paint path and the scanout changes without
+  `gfx-skip-unmodelled` or a model refusal.
 - **Real body MCU keys.** With the real `ex2270` image, the `mcu-keys=`
   machine property (at startup, or `qom-set /machine mcu-keys` at run time)
   drives the MCU's own key scan and the real MCU sends family2 kind 1 switch
@@ -108,17 +114,20 @@ scripts also run from this repository's copy when `Z5II_FW` and
   table is still a minimal declared fill, not recovered calibration. The
   z9lab capture models consume synthetic `NZ9RAW1` bars; the physical sensor
   protocol and real calibration tables are not modeled or recovered.
-- **Still capture, playback navigation, movie recording, card storage, USB,
-  lens and Wi-Fi/Bluetooth** are not fully brought up or validated on the
-  Z5II. The direct `play` key on the normal boot opens the playback screen
-  and changes the scanout; a deeper menu/playback navigation path was seen
-  reaching a GFX path draw into a YUV target (write `0x4604a001` at
-  `0x15540000`, `pc=0x04026ecc4`), which the GFX model currently refuses.
-  `-machine gfx-skip-unmodelled=on` lets exploratory runs pass such draws
-  without painting them. `mcu-keys=half`/`full` with `lens=on` reached the
-  shutter contacts but did not start a still capture (`engine15e2` jobs stayed
-  0), and `movie` did not enable video streaming; the shared Z 6III models for
-  these paths are in the tree but still need Z5II adaptation/validation.
+- **Still capture is validated up to JPEG generation, but not to card
+  storage; movie recording, USB, lens and Wi-Fi/Bluetooth are still
+  incomplete.** With GDB-injected release/job events `0x4110004`,
+  `0x4110008` and `0x40D000D`, the still path runs `engine150c` units
+  `0x401e`, one D980 DMA frame, and `engine15e2` produces a valid full-size
+  6048x4032 JPEG (431900 bytes, starts `FFD8FFE0`, ends `FFD9`) plus
+  preview/thumbnail JPEGs. This is not yet a fully natural shutter release:
+  `A03FB91DC` stays 0, `A03FB91C0` remains `0x405f` without the `0x10000` bit
+  (logging code 4095), and the NAND image is unchanged because card/volume
+  write-back has not been reached. The `movie` key changes the scanout, but
+  video stream models remain disabled with 0 frames; the shared Z 6III video
+  models still need Z5II adaptation/validation. `mcu-keys=half`/`full` with
+  `lens=on` still depends on the timing of the real MCU key/contact path, so
+  capture experiments may need a retry or the injected events above.
 - **A few key names have no Z5II switch.** The ex2270 firmware contains no
   FMPI2C1 base (`0x40006000`) and no `IoExpCyc` task, so it never issues the
   Z 6III expander reads at `0x22`/`0x23`; its key path is the GPIO matrix and
@@ -190,7 +199,7 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 75-patch series builds
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 78-patch series builds
 with the commands above.
 
 `--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
@@ -444,6 +453,15 @@ the unreliable idle-breakpoint race.
   that normal boot reaches the APPLV menu/live-view path without it.
 - Patch `0075` moves `z5ii_qemu_ui.py` onto the RTOS CPU3 hand-off path with
   `liveview-ready=off` and `power-off=continue`.
+- Patch `0076` models the SDIO vendor status handshake at `+0xb4` (returns
+  `0x11` in the low six bits after `+0x58` bit 0 is raised) and keeps the
+  active-low second-slot card-detect pin high when no card is inserted.
+- Patch `0077` implements the black-alpha paint path into YUV targets for the
+  playback GFX commit `0x4604a001` (formats `0x71`/`0x72`), delegating zero
+  source alpha to the measured zero-paint path.
+- Patch `0078` adds `primary-d980-source-bit0-model` for the Z5II front
+  mode2→3 still-capture sequence that never writes source bitmap `0x200`,
+  enables it in `z5ii_liveview.py`, and adds CPU/PC to the 150c control trace.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -465,6 +483,9 @@ the unreliable idle-breakpoint race.
 | 0073 | Z5II: normal-boot live-view check and TPJ/VR SNOR unblocks |
 | 0074 | Z5II: disable the declared liveview-ready shim by default |
 | 0075 | Z5II: run the UI tool on the RTOS CPU3 hand-off path |
+| 0076 | Z5II: complete SD host ready status and empty-second-slot detect |
+| 0077 | Z5II: paint black-alpha playback paths into YUV targets |
+| 0078 | Z5II: arm the still capture frame on front mode 2 to 3 |
 
 ## Acknowledgements
 

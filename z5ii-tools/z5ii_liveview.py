@@ -103,7 +103,7 @@ Z9_PROPS = (
     "primary-reset-parameter-retention-model=on;primary20-empty-reset-model=on;"
     "primary-d980-packed14-model=on;primary-d980-single-frame-model=on;"
     "primary-d980-source-notify-model=on;raw-source-boundary-model=on;"
-    "primary-d980-prepared-start-model=on;primary-d980-channel-boundary-model=on;"
+    "primary-d980-prepared-start-model=on;primary-d980-source-bit0-model=on;primary-d980-channel-boundary-model=on;"
     "primary-capture-direct-stop-model=on;engine1543-capture-control-model=on;"
     "engine15e2-config-model=on;engine153-config-model=on;"
     "engine153-inplace-identity-model=on;engine153-alternate-bank-model=on;"

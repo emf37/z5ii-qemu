@@ -1,0 +1,108 @@
+From 206d9accffeb9fe45841156ace58e04df0251adb Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Tue, 22 Dec 2026 09:17:16 +0800
+Subject: [PATCH 78/78] Z5II: arm the still capture frame on front mode 2 to 3
+
+Add primary-d980-source-bit0-model: the Z5II 120 firmware front sequence writes channel mode 2 then 3 while event_control_1508 group 3 keeps only its ordinary bit 0 and never writes source bitmap 0x200. Accept that bit-0 source-ready condition for the single-frame still model, require the single-frame model at realize time, enable the property in z5ii_liveview.py, and include CPU/PC in the 150c control diagnostic log. Verified in QEMU: D980 DMA frames=1, engine15e2 encodes a 6048x4032 JPEG (431900 bytes, SOI/EOI valid).
+---
+ hw/arm/nikon-z63-z9lab.c    | 25 +++++++++++++++++++++++--
+ hw/arm/nikon-z9-d980.h      |  4 ++++
+ z5ii-tools/z5ii_liveview.py |  2 +-
+ 3 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index e2df6f3..1e9cbd3 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -734,6 +734,7 @@ struct NikonZ9State {
+     bool primary_d980_source_notify_model;
+     uint64_t primary_d980_source_notifications;
+     bool primary_d980_prepared_start_model, primary_d980_prepared;
++    bool primary_d980_source_bit0_model; /* Z5II front mode2->3 without bitmap200 */
+     bool primary_d980_single_source200_latched;
+     uint64_t primary_d980_prepare_requests, primary_d980_prepared_starts, primary_d980_prepare_cancelled;
+     bool engine15e2_preflight_model, engine15e2_last_count_only;
+@@ -10896,6 +10897,21 @@ static char *get_primary_d980_prepared_start_state(Object *obj, Error **errp)
+         s->primary_d980_prepare_requests, s->primary_d980_prepared_starts, s->primary_d980_prepare_cancelled);
+ }
+ 
++static bool get_primary_d980_source_bit0_model(Object *obj, Error **errp)
++{
++    return NIKON_Z9_LAB(obj)->primary_d980_source_bit0_model;
++}
++
++static void set_primary_d980_source_bit0_model(Object *obj, bool value, Error **errp)
++{
++    NikonZ9State *s = NIKON_Z9_LAB(obj);
++    if (s->image_ram.ram || s->image_ram.rom_device) {
++        error_setg(errp, "primary-d980-source-bit0-model is immutable after realization");
++        return;
++    }
++    s->primary_d980_source_bit0_model = value;
++}
++
+ static bool get_primary_d980_channel_boundary_model(Object *obj, Error **errp)
+ {
+     return NIKON_Z9_LAB(obj)->primary_d980_channel_boundary_model;
+@@ -12116,9 +12132,9 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
+             s->primary_parameter_starts++;
+         }
+     }
+-    fprintf(stderr, "Z9_150C_CONTROL addr=%" HWADDR_PRIx " value=%" PRIx64
++    fprintf(stderr, "Z9_150C_CONTROL cpu=%d pc=0x%" PRIx64 " addr=%" HWADDR_PRIx " value=%" PRIx64
+             " latched=%x active=%x; waiting for input, no DMA/completion\n",
+-            addr, value, s->engine150c_latched, s->engine150c_active);
++            current_cpu ? current_cpu->cpu_index : -1, current_cpu ? ARM_CPU(current_cpu)->env.pc : 0, addr, value, s->engine150c_latched, s->engine150c_active);
+     statistics_update(s);
+     return true;
+ }
+@@ -21674,6 +21690,10 @@ static G_GNUC_UNUSED void nikon_z9_init(MachineState *machine)
+         error_report("primary-d980-prepared-start-model requires single frame model");
+         exit(1);
+     }
++    if (s->primary_d980_source_bit0_model && !s->primary_d980_single_model) {
++        error_report("primary-d980-source-bit0-model requires single frame model");
++        exit(1);
++    }
+     if (s->primary_d980_source_notify_model &&
+         (!s->primary_d980_single_model || !s->raw_source_boundary_model)) {
+         error_report("primary-d980-source-notify-model requires single frame and source boundary models");
+@@ -22346,6 +22366,7 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
+     object_class_property_add_str(oc, "primary-d980-source-notify-state", get_primary_d980_source_notify_state, NULL);
+     object_class_property_add_bool(oc, "primary-d980-live-single-model", get_primary_d980_live_single_model, set_primary_d980_live_single_model);
+     object_class_property_add_bool(oc, "primary-d980-prepared-start-model", get_primary_d980_prepared_start_model, set_primary_d980_prepared_start_model);
++    object_class_property_add_bool(oc, "primary-d980-source-bit0-model", get_primary_d980_source_bit0_model, set_primary_d980_source_bit0_model);
+     object_class_property_add_str(oc, "primary-d980-prepared-start-state", get_primary_d980_prepared_start_state, NULL);
+     object_class_property_add_bool(oc, "primary-d980-channel-boundary-model", get_primary_d980_channel_boundary_model, set_primary_d980_channel_boundary_model);
+     object_class_property_add_str(oc, "primary-d980-channel-boundary-state", get_primary_d980_channel_boundary_state, NULL);
+diff --git a/hw/arm/nikon-z9-d980.h b/hw/arm/nikon-z9-d980.h
+index 6ed66ab..477b670 100644
+--- a/hw/arm/nikon-z9-d980.h
++++ b/hw/arm/nikon-z9-d980.h
+@@ -214,6 +214,10 @@ static void primary_d980_single_tick(void *opaque)
+      * this separate input. Never fabricate a front/status result. */
+     bool source_ready = (s->event_control_1508[3] & 0x201) == 0x201 ||
+         (s->z63_still && s->primary_d980_single_source200_latched &&
++         (s->event_control_1508[3] & 1)) ||
++        /* Z5II 120 firmware: front mode2->3 arms the still while group 3
++         * keeps only its ordinary bit 0; it never writes source bitmap 0x200. */
++        (s->z63_still && s->primary_d980_source_bit0_model &&
+          (s->event_control_1508[3] & 1));
+     if (source_ready &&
+         primary_d980_receive(s, true)) {
+diff --git a/z5ii-tools/z5ii_liveview.py b/z5ii-tools/z5ii_liveview.py
+index 018101d..c8f6cad 100755
+--- a/z5ii-tools/z5ii_liveview.py
++++ b/z5ii-tools/z5ii_liveview.py
+@@ -103,7 +103,7 @@
+     "primary-reset-parameter-retention-model=on;primary20-empty-reset-model=on;"
+     "primary-d980-packed14-model=on;primary-d980-single-frame-model=on;"
+     "primary-d980-source-notify-model=on;raw-source-boundary-model=on;"
+-    "primary-d980-prepared-start-model=on;primary-d980-channel-boundary-model=on;"
++    "primary-d980-prepared-start-model=on;primary-d980-source-bit0-model=on;primary-d980-channel-boundary-model=on;"
+     "primary-capture-direct-stop-model=on;engine1543-capture-control-model=on;"
+     "engine15e2-config-model=on;engine153-config-model=on;"
+     "engine153-inplace-identity-model=on;engine153-alternate-bank-model=on;"
+-- 
+2.53.0
+

@@ -1,0 +1,69 @@
+From 81e2ad009ff29d392b8efdaf27581ff38d602863 Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Tue, 22 Dec 2026 09:17:16 +0800
+Subject: [PATCH 76/78] Z5II: complete SD host ready status and
+ empty-second-slot detect
+
+Model the Z5II SDIO storage handshake: after the driver writes +0x58 bit 0, sub_4028cfac polls vendor status +0xb4 until its low six bits read 0x11 (sub_4028d0e0). Return that declared ready value for file-backed SDIO instead of stopping in the card-access error path. Keep port 3 bit 1 high so the active-low second-slot card-detect descriptor at 0xa028090f8 sees no card rather than entering card-error state 3. This is controller/slot handshake state, not card data.
+---
+ hw/arm/nikon-z63-storage.h | 12 ++++++++++++
+ hw/arm/nikon-z63.c         | 13 +++++++++++++
+ 2 files changed, 25 insertions(+)
+
+diff --git a/hw/arm/nikon-z63-storage.h b/hw/arm/nikon-z63-storage.h
+index 44acde0..0025804 100644
+--- a/hw/arm/nikon-z63-storage.h
++++ b/hw/arm/nikon-z63-storage.h
+@@ -568,6 +568,18 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
+     }
+     stored = f->words[off / 4];
+ 
++    /* Z5II storage bring-up: after writing +0x58 = 1 the driver at
++     * sub_4028cfac polls the vendor status word +0xb4 until its low six
++     * bits read 0x11 (sub_4028d0e0), then marks the controller ready.
++     * The word is not a plain storage register on a real controller.
++     * DECLARED: report the ready value once the guest has raised +0x58
++     * bit 0, so the firmware does not stop in its card-access error path.
++     * This is a controller handshake, not card data. */
++    if (f->kind == Z63_SD_FILE_SDIO && off == 0xb4 &&
++        (f->words[0x58 / 4] & 1u)) {
++        return (stored & ~0x3fu) | 0x11u;
++    }
++
+     switch (z63_sd_class(f, off)) {
+     case Z63_SD_CTRL:
+         return stored;
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 306460b..c6815f4 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -2189,6 +2189,16 @@ static void z63_release_contacts(NikonZ63State *s)
+ #define Z63_USB_VBUS_WORD       0x038   /* port 14 */
+ #define Z63_USB_VBUS_BIT        10
+ 
++/* Second SD slot card-detect.  The volume-0 descriptor at 0xa028090f8 is
++ * { .reg = 0x0d15100c, .bit = 1 } and sub_415D60C() treats a zero bit as
++ * card-present; the pin is active-low.  The EXPEED writes 0xffff0800 to
++ * the same port-3 word to drive the power-hold output (bit 11), and a
++ * latch-only model clears bit 1, so the firmware thinks a card is inserted
++ * and ends up in card-error state 3.  With no card modelled, keep the
++ * detect input high. */
++#define Z63_SD2_CD_WORD         0x00c   /* port 3 */
++#define Z63_SD2_CD_BIT          1
++
+ static uint16_t z63_gpio_board_inputs(NikonZ63State *s, hwaddr addr,
+                                       uint16_t value)
+ {
+@@ -2196,6 +2206,9 @@ static uint16_t z63_gpio_board_inputs(NikonZ63State *s, hwaddr addr,
+         value = (value & ~(1u << Z63_USB_VBUS_BIT)) |
+                 (s->usb_cable << Z63_USB_VBUS_BIT);
+     }
++    if (addr == Z63_SD2_CD_WORD) {
++        value |= (1u << Z63_SD2_CD_BIT);
++    }
+     if (addr == Z63_LENS_RDY_WORD) {
+         value = z63_lens_rdy_word(&s->lens, value);     /* pin 41 */
+     }
+-- 
+2.53.0
+

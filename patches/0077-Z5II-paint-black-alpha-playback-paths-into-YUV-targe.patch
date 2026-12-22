@@ -1,0 +1,182 @@
+From 64a7bd018a1b061191ec8ae744655128b9928223 Mon Sep 17 00:00:00 2001
+From: numacode-build <build@numacode.local>
+Date: Tue, 22 Dec 2026 09:17:16 +0800
+Subject: [PATCH 77/78] Z5II: paint black-alpha playback paths into YUV targets
+
+Accept the playback draw path committed by word 0x4604a001 into YUV targets (formats 0x71/0x72). Add z63_gfx_black_path_yuva ported from z9-qemu graphics_black_path_yuva (GPL-2.0-or-later, WonderLantern) for nonzero source alpha, with source_alpha == 0 delegating to the measured zero-paint path. Log the first black-alpha YUV path so regressions remain visible.
+---
+ hw/arm/nikon-z63-gfx.h | 137 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 133 insertions(+), 4 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-gfx.h b/hw/arm/nikon-z63-gfx.h
+index 2b58f4d..823aecd 100644
+--- a/hw/arm/nikon-z63-gfx.h
++++ b/hw/arm/nikon-z63-gfx.h
+@@ -1522,6 +1522,133 @@ static const char *z63_gfx_zero_path_yuva(Z63Gfx *g, const uint8_t *mask,
+     return NULL;
+ }
+ 
++/* Black/zero-alpha paint into YUV planes.  SRC_OVER and coverage need the
++ * forward and inverse YUV converters; source_alpha == 0 delegates to the
++ * measured zero-paint path.  Ported from z9-qemu's graphics_black_path_yuva
++ * (GPL-2.0-or-later, WonderLantern): black RGB with nonzero alpha is what
++ * playback emits when it shades a YUV target. */
++static const char *z63_gfx_black_path_yuva(Z63Gfx *g, const uint8_t *mask,
++                                           unsigned pitch, unsigned height,
++                                           unsigned samples, bool over,
++                                           unsigned source_alpha)
++{
++    static bool first_yuva_path;
++    uint32_t *c48 = g->bank[6];
++    bool planar = (c48[0x21] & 0xffff) == 0x71;
++    unsigned bpp = planar ? 1 : 2;
++    if (!first_yuva_path) {
++        first_yuva_path = true;
++        error_report("Z63_GFX: first black-alpha path into a YUV target");
++    }
++    uint64_t cb = UINT64_MAX, ce = 0, ab = UINT64_MAX, ae = 0;
++    hwaddr color, alpha;
++    g_autofree uint8_t *colors = NULL, *alphas = NULL;
++
++    if (!source_alpha) {
++        return z63_gfx_zero_path_yuva(g, mask, pitch, height, samples, over);
++    }
++    if ((pitch & 1) || !z63_gfx_yuv_valid(g, 0x901) ||
++        !z63_gfx_yuv_valid(g, 0x911) || c48[0x900] != 0x4e4e0002 ||
++        c48[0x2a] != c48[0x2b] || c48[0x912] || c48[0x919] ||
++        c48[0x911] != c48[0x914] || c48[0x911] != c48[0x917]) {
++        return "YUV planes/matrices for a black-alpha path "
++               "(0x48 0x900/0x901/0x911/0x2a)";
++    }
++    for (unsigned y = 0; y < height; y++) {
++        for (unsigned x = 0; x < pitch; x += 2) {
++            uint64_t at = (uint64_t)y * pitch + x;
++
++            if (mask[at] || mask[at + 1]) {
++                cb = MIN(cb, at * bpp);
++                ce = MAX(ce, (at + 2) * bpp);
++                ab = MIN(ab, at);
++                ae = MAX(ae, at + 2);
++            }
++        }
++    }
++    if (ce > 64 * MiB || ae > 32 * MiB ||
++        !z63_gfx_bus(g, c48[0x20], MAX(ce, 2 * bpp), &color) ||
++        !z63_gfx_bus(g, c48[0x2a], MAX(ae, 2), &alpha) ||
++        (ce && z63_gfx_overlap(color + cb, ce - cb, alpha + ab, ae - ab))) {
++        return "YUV planes the engine's NoC window does not reach";
++    }
++    if (!ce) {
++        return NULL;
++    }
++    colors = g_malloc(ce);
++    alphas = g_malloc(ae);
++    cpu_physical_memory_read(color, colors, ce);
++    cpu_physical_memory_read(alpha, alphas, ae);
++    for (unsigned y = 0; y < height; y++) {
++        unsigned first = pitch, last = 0;
++
++        for (unsigned x = 0; x < pitch; x += 2) {
++            uint64_t at = (uint64_t)y * pitch + x;
++            uint8_t *pair, *aa;
++            uint8_t rgba[2][4], packed[4], yyuv[4];
++            const uint8_t opaque[2] = { 255, 255 };
++
++            if (!mask[at] && !mask[at + 1]) {
++                continue;
++            }
++            first = MIN(first, x);
++            last = x + 2;
++            pair = colors + at * bpp;
++            aa = alphas + at;
++            yyuv[0] = pair[0];
++            yyuv[1] = pair[1];
++            yyuv[2] = planar ? aa[0] : pair[2];
++            yyuv[3] = planar ? aa[1] : pair[3];
++            z63_gfx_yuv_decode(g, yyuv, planar ? opaque : aa, rgba);
++            for (unsigned p = 0; p < 2; p++) {
++                unsigned k = mask[at + p];
++                unsigned denom, source_weight, keep, result_alpha;
++
++                if (!k) {
++                    continue;
++                }
++                denom = samples * (over ? 255 : 1);
++                source_weight = k * (over ? 255 : 1);
++                keep = over ? denom - source_alpha * k : samples - k;
++                result_alpha = source_alpha * source_weight +
++                               rgba[p][3] * keep;
++                for (unsigned c = 0; c < 3; c++) {
++                    uint64_t value = (uint64_t)rgba[p][c] * rgba[p][3] * keep;
++
++                    rgba[p][c] = result_alpha ?
++                        (value + result_alpha / 2) / result_alpha : 0;
++                }
++                rgba[p][3] = (result_alpha + denom / 2) / denom;
++                if (!planar) {
++                    aa[p] = rgba[p][3];
++                }
++            }
++            z63_gfx_yuv_encode(g, rgba, packed);
++            if (mask[at]) {
++                pair[0] = packed[0];
++                if (planar) {
++                    aa[0] = packed[2];
++                    aa[1] = packed[3];
++                } else {
++                    pair[2] = packed[2];
++                    pair[3] = packed[3];
++                }
++            }
++            if (mask[at + 1]) {
++                pair[1] = packed[1];
++            }
++        }
++        if (last) {
++            uint64_t off = (uint64_t)y * pitch + first;
++
++            cpu_physical_memory_write(color + off * bpp, colors + off * bpp,
++                                      (last - first) * bpp);
++            cpu_physical_memory_write(alpha + off, alphas + off, last - first);
++        }
++    }
++    return NULL;
++}
++
+ /* Draw the pending path. NULL on success, else the check that failed. */
+ static const char *z63_gfx_render_path(Z63Gfx *g)
+ {
+@@ -1534,8 +1661,9 @@ static const char *z63_gfx_render_path(Z63Gfx *g)
+     unsigned x0 = c47[0xe0] >> 16, y0 = c47[0xe0] & 0xffff;
+     unsigned x1 = c47[0xe1] >> 16, y1 = c47[0xe1] & 0xffff;
+     unsigned pitch = c48[0x21] >> 16, fmt = c48[0x21] & 0xffff;
+-    bool zero_mode = c47[0xc0] == 0 && c47[0xc1] == 0;
+-    bool zero_yuva = c47[0xc1] == 0 && (fmt == 0x72 || fmt == 0x71);
++    bool zero_mode = c47[0xc0] == 0 && !(c47[0xc1] & 0xffffff00U);
++    bool zero_yuva = !(c47[0xc1] & 0xffffff00U) &&
++                     (fmt == 0x72 || fmt == 0x71);
+     unsigned pixel_bpp = zero_yuva ? (fmt == 0x71 ? 1 : 2) : 4;
+     unsigned stride = pitch * pixel_bpp, sheight, last_row;
+     unsigned quality = c46[0x60], axis = 1u << ((quality >> 2) & 3);
+@@ -1582,7 +1710,7 @@ static const char *z63_gfx_render_path(Z63Gfx *g)
+         rgba[c] = rgba[3] ? (v * 255 + rgba[3] / 2) / rgba[3] : 0;
+     }
+     z63_gfx_color_pixel(g, rgba, conv);
+-    NEED(!zero_yuva || (!conv[0] && !conv[1] && !conv[2] && !conv[3] &&
++    NEED(!zero_yuva || (!conv[0] && !conv[1] && !conv[2] &&
+                         (uint64_t)pitch * sheight <= 32 * MiB),
+          "a painted path into the YUV planes");
+ #undef NEED
+@@ -1713,7 +1841,8 @@ static const char *z63_gfx_render_path(Z63Gfx *g)
+         }
+     }
+     if (zero_yuva) {
+-        why = z63_gfx_zero_path_yuva(g, buffer, pitch, sheight, samples, over);
++        why = z63_gfx_black_path_yuva(g, buffer, pitch, sheight, samples,
++                                      over, conv[3]);
+         if (why) {
+             return why;
+         }
+-- 
+2.53.0
+
