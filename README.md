@@ -11,17 +11,17 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     78 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     79 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0078 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0079 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
-key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint and
-still-capture front-request patches. The commands below run from the
+key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
+still-capture front-request and SD Slot 1 storage patches. The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -96,6 +96,17 @@ scripts also run from this repository's copy when `Z5II_FW` and
   no longer need it. Setting `0x208C` (storage `0xA03EB4D0C`) is already
   cleared to zero by the firmware's own settings initialisation on this boot,
   so the shim does not write it.
+- **SD Slot 1 storage (`sd-card=`).** Patch `0079` attaches a raw
+  power-of-two SD image (`-machine sd-card=<path>`) to Slot 1 (`F_SDH30` at
+  `0x17820000`, active-low `EXS +0x000C` bit 0 card-detect,
+  `Z63_SPI_EXS_UHS2_1_F_SDH30_ALL`) backed by QEMU `TYPE_SD_CARD` (`SDBus`)
+  with SDHCI 3.0 command/PIO/SDMA/32-bit ADMA2 transfers and NoC Group 12
+  DRAM tiling. Verified on Z5II `Ver.01.20.i0`: 1 GiB SDSC FAT32 mount
+  (`[-E-]` → `[ 120]`, `NIKON001.DSC`/`DCIM/`/`NIKON/Z5_2/` created), 1 GiB
+  and 4 GiB SDHC (`CCS=1`) blank-card in-camera formatting (`[ For ]` →
+  MBR + FAT16B/FAT32 `NIKON Z5_2`), and full-size `6048x4032` JPEG +
+  `NC_FLLST.DAT` write-back to Slot 1 during Silent Mode still capture. When
+  `sd-card=` is omitted, default behaviour is unchanged.
 - **Normal power-off and persistence.** The real body-MCU `power=off` path now
   runs the complete shutdown state machine: the EXPEED saves settings and the
   power-down RAM dump (`sub_4E9CADC`, `Z63_RAMDMP`), signals `SysC_Sus`,
@@ -114,16 +125,18 @@ scripts also run from this repository's copy when `Z5II_FW` and
   table is still a minimal declared fill, not recovered calibration. The
   z9lab capture models consume synthetic `NZ9RAW1` bars; the physical sensor
   protocol and real calibration tables are not modeled or recovered.
-- **Still capture is validated up to JPEG generation, but not to card
-  storage; movie recording, USB, lens and Wi-Fi/Bluetooth are still
-  incomplete.** With GDB-injected release/job events `0x4110004`,
-  `0x4110008` and `0x40D000D`, the still path runs `engine150c` units
-  `0x401e`, one D980 DMA frame, and `engine15e2` produces a valid full-size
-  6048x4032 JPEG (431900 bytes, starts `FFD8FFE0`, ends `FFD9`) plus
-  preview/thumbnail JPEGs. This is not yet a fully natural shutter release:
-  `A03FB91DC` stays 0, `A03FB91C0` remains `0x405f` without the `0x10000` bit
-  (logging code 4095), and the NAND image is unchanged because card/volume
-  write-back has not been reached. The `movie` key changes the scanout, but
+- **Still capture writes to Slot 1 SD when attached (`sd-card=`), but natural
+  shutter release, Live View resume, movie recording, USB, lens and
+  Wi-Fi/Bluetooth are still incomplete.** With `sd-card=` attached, Silent
+  Mode enabled, and `primary-d980-source-bit0-model=on`, still capture runs
+  `engine150c` units `0x401e`, one D980 DMA frame, `engine15e2` encodes a
+  valid full-size 6048x4032 JPEG (plus preview/thumbnail JPEGs), and the
+  firmware writes `DCIM/xxxNZ5_2/DSC_nnnn.JPG` (Exif `"NIKON Z5_2"`,
+  `"Ver.01.20"`) and `NC_FLLST.DAT` to the Slot 1 SD image via 32-bit ADMA2.
+  Without `sd-card=`, or with GDB-injected release/job events `0x4110004`,
+  `0x4110008` and `0x40D000D`, JPEG generation is validated up to RAM
+  (`A03FB91DC` stays 0, `A03FB91C0` remains `0x405f` without the `0x10000`
+  bit, and Live View does not yet resume automatically after the shot). The `movie` key changes the scanout, but
   video stream models remain disabled with 0 frames; the shared Z 6III video
   models still need Z5II adaptation/validation. `mcu-keys=half`/`full` with
   `lens=on` still depends on the timing of the real MCU key/contact path, so
@@ -199,7 +212,7 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 78-patch series builds
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 79-patch series builds
 with the commands above.
 
 `--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
@@ -462,6 +475,11 @@ the unreliable idle-breakpoint race.
 - Patch `0078` adds `primary-d980-source-bit0-model` for the Z5II front
   mode2→3 still-capture sequence that never writes source bitmap `0x200`,
   enables it in `z5ii_liveview.py`, and adds CPU/PC to the 150c control trace.
+- Patch `0079` adds `-machine sd-card=<path>` for SD Slot 1 (`F_SDH30` at
+  `0x17820000`, `EXS +0x000C` bit 0 active-low CD, NoC Group 12 DRAM tiling)
+  backed by QEMU `TYPE_SD_CARD` (`SDBus`) with SDHCI 3.0 PIO/SDMA/32-bit
+  ADMA2 transfers, Z5II `ACMD51` empty-FIFO tolerance (`0x4029bf0c..0x4029bf38`),
+  and SD-spec big-endian `ACMD22` (`0x4029becc`).
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -486,6 +504,7 @@ the unreliable idle-breakpoint race.
 | 0076 | Z5II: complete SD host ready status and empty-second-slot detect |
 | 0077 | Z5II: paint black-alpha playback paths into YUV targets |
 | 0078 | Z5II: arm the still capture frame on front mode 2 to 3 |
+| 0079 | Z5II: Slot 1 SDHCI 3.0 / ADMA2 / SDBus card backend (`-machine sd-card=`) |
 
 ## Acknowledgements
 
