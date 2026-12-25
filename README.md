@@ -100,11 +100,12 @@ scripts also run from this repository's copy when `Z5II_FW` and
   power-of-two SD image (`-machine sd-card=<path>`) to Slot 1 (`F_SDH30` at
   `0x17820000`, active-low `EXS +0x000C` bit 0 card-detect,
   `Z63_SPI_EXS_UHS2_1_F_SDH30_ALL`) backed by QEMU `TYPE_SD_CARD` (`SDBus`)
-  with SDHCI 3.0 command/PIO/SDMA/32-bit ADMA2 transfers and NoC Group 12
-  DRAM tiling. Verified on Z5II `Ver.01.20.i0`: 1 GiB SDSC FAT32 mount
-  (`[-E-]` → `[ 120]`, `NIKON001.DSC`/`DCIM/`/`NIKON/Z5_2/` created), 1 GiB
-  and 4 GiB SDHC (`CCS=1`) blank-card in-camera formatting (`[ For ]` →
-  MBR + FAT16B/FAT32 `NIKON Z5_2`), and full-size `6048x4032` JPEG +
+  with SDHCI 3.0 command/PIO/SDMA/32-bit ADMA2 transfers (selected from Host
+  Control 1 `+0x28` bits `4:3`) and NoC Group 12 DRAM tiling. Verified on Z5II
+  `Ver.01.20.i0` via `z5ii-tools/verify_sd_slot1.py`: 1 GiB SDSC FAT32 mount
+  (`[-E-]` → `[ 120]`, `DCIM/` + `NIKON/Z5_2/` created), 1 GiB and 4 GiB SDHC
+  (`CCS=1`) card attach/in-camera format (`[ For ]` → MBR + FAT16B/FAT32
+  `NIKON Z5_2`), machine `system_reset`, and full-size `6048x4032` JPEG +
   `NC_FLLST.DAT` write-back to Slot 1 during Silent Mode still capture. When
   `sd-card=` is omitted, default behaviour is unchanged.
 - **Normal power-off and persistence.** The real body-MCU `power=off` path now

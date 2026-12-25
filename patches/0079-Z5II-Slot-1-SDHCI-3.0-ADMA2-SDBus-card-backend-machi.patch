@@ -1,43 +1,38 @@
-From 04bf8327d76af0f2d68beab30d6f04aeabc9486e Mon Sep 17 00:00:00 2001
+From 5d27dc3dd3cb548b63bedbd8c20238b29d68a6a7 Mon Sep 17 00:00:00 2001
 From: skyworldp <88127963+skyworldp@users.noreply.github.com>
-Date: Thu, 24 Dec 2026 14:06:48 +0800
+Date: Sat, 26 Dec 2026 04:12:18 +0800
 Subject: [PATCH] Z5II: Slot 1 SDHCI 3.0 / ADMA2 / SDBus card backend (-machine
  sd-card=)
 
-Add -machine sd-card=<raw-image> to attach a QEMU TYPE_SD_CARD on an
-SDBus to SD Slot 1 (F_SDH30 at 0x17820000, EXS +0x000c bit 0 active-low
-card-detect, SPI Z63_SPI_EXS_UHS2_1_F_SDH30_ALL):
+Attach a raw power-of-two SD card image to Slot 1 (F_SDH30 at 0x17820000)
+via -machine sd-card=<path>, backed by QEMU TYPE_SD_CARD (SDBus) and wired
+to EXS active-low card-detect (+0x000C bit 0), SPI IRQ
+Z63_SPI_EXS_UHS2_1_F_SDH30_ALL, and NoC Group 12 DRAM tiling.
 
-- hw/arm/nikon-z63-usb.h: clear EXS +0x000c bit 0 when sd_present is set;
-  leave default behavior unchanged when sd-card= is omitted.
-- hw/arm/nikon-z63-noc.h: tile NoC Group 12 (0x1409c040, 16 slots = 8
-  read + 8 write x 128 MiB) across DRAM so Z5II 0x402e9434 ->
-  0x40cb8fa8(group=12, ...) translates SD DMA buffers above +128 MiB.
-- hw/arm/nikon-z63-storage.h: implement SDHCI 3.0 command execution,
-  PIO read/write, SDMA (+0x00), 32-bit ADMA2 (+0x58/+0x5c), Auto
-  CMD12/CMD23, and W1C IRQ status/signaling. Handle two Z5II/QEMU
-  details: empty PIO FIFO reads return 0 when a card is attached
-  (Z5II 0x4029bf0c..0x4029bf38 issues an extra ldr wzr on ACMD51 SCR),
-  and byte-swap ACMD22 (SEND_NUM_WR_BLOCKS) to SD big-endian because
-  QEMU hw/sd/sd.c returns host-endian while Z5II 0x4029becc applies REV.
-- hw/arm/nikon-z63.c: expose the sd-card machine property and wire
-  z63_storage_attach_sd() when set.
+Addresses review feedback:
+- Common ACMD22 big-endian byte-swap helper (z63_sd_read_card_data) shared
+  by both PIO and DMA read paths.
+- Strict ADMA2 validation: bounded transfer size (34 MiB) and descriptor
+  chain (2048), explicit invalid-descriptor / length-overflow rejection,
+  requiring end_seen && done == total, and ADMA error status (+0x54 / +0x30
+  bit 25) propagation without falsely asserting Transfer Complete.
+- Direction-aware and bounds-checked z63_sd_bus_to_pa() (prefers requested
+  NoC group 12 direction first, falls back to sibling disjoint aperture when
+  Z5II resolves SD DMA via even slots, and bounds-checks all PA ranges).
+- Derive DMA mode from SDHCI Host Control 1 (+0x28 bits 4:3: 00b SDMA,
+  10b 32-bit ADMA2) instead of last-written register heuristic, and latch
+  sdio_ready on +0x58 bit 0 so patch 0076's +0xb4 ready poll survives once
+  +0x58 holds an aligned ADMA2 descriptor pointer.
+- Complete z63_storage_reset() (PIO/app_cmd/sdio_ready/counters, IRQ lower,
+  bus_cold_reset) registered with qemu_register_reset().
 
-Verified against Z5II Ver.01.20.i0 firmware:
-- 1 GiB SDSC FAT32 mount ([-E-] -> [ 120], NIKON001.DSC / DCIM/ created)
-- 1 GiB blank card in-camera format ([ For ] -> MBR + FAT16B NIKON Z5_2)
-- 4 GiB sparse SDHC (CCS=1) blank card in-camera format (-> MBR + FAT32
-  NIKON Z5_2, [ 484])
-- Still capture (Silent Mode ON, primary-d980-source-bit0-model=on)
-  writes a valid 6048x4032 JPEG (DCIM/108NZ5_2/DSC_0220.JPG, EXIF
-  NIKON Z5_2 Ver.01.20) + NC_FLLST.DAT via ADMA2 to Slot 1
-- Default boot without sd-card= is unchanged (0 stops, Live View active)
+When -machine sd-card= is omitted, default behaviour is unchanged.
 ---
  hw/arm/nikon-z63-noc.h     |   2 +-
- hw/arm/nikon-z63-storage.h | 399 ++++++++++++++++++++++++++++++++++++-
+ hw/arm/nikon-z63-storage.h | 510 ++++++++++++++++++++++++++++++++++++-
  hw/arm/nikon-z63-usb.h     |   3 +-
  hw/arm/nikon-z63.c         |  31 ++-
- 4 files changed, 430 insertions(+), 5 deletions(-)
+ 4 files changed, 540 insertions(+), 6 deletions(-)
 
 diff --git a/hw/arm/nikon-z63-noc.h b/hw/arm/nikon-z63-noc.h
 index 181ea68..ec038d1 100644
@@ -53,7 +48,7 @@ index 181ea68..ec038d1 100644
                      w[5] = 0;
                  }
 diff --git a/hw/arm/nikon-z63-storage.h b/hw/arm/nikon-z63-storage.h
-index 0025804..aa53aa2 100644
+index 0025804..0d4f361 100644
 --- a/hw/arm/nikon-z63-storage.h
 +++ b/hw/arm/nikon-z63-storage.h
 @@ -303,6 +303,15 @@ static void z63_stop_write(const char *block, hwaddr addr, unsigned size,
@@ -72,7 +67,7 @@ index 0025804..aa53aa2 100644
  
  /* ------------------------------------------------------------------ */
  /* Lower-page sequencer status, 0x17828060 and 0x1782807C.             */
-@@ -374,8 +383,281 @@ struct Z63StorageState {
+@@ -374,8 +383,371 @@ struct Z63StorageState {
       * read and says so, instead of being handed a declared value it never
       * asked for. */
      bool caps_stub;
@@ -85,10 +80,15 @@ index 0025804..aa53aa2 100644
 +    uint8_t *pio_buf;
 +    size_t pio_cap, pio_len, pio_pos, pio_blksize;
 +    bool pio_read, pio_auto_cmd12;
-+    bool dma_use_adma, app_cmd;
++    bool app_cmd, sdio_ready;
 +    uint64_t cmd_count, dma_count, read_bytes, write_bytes;
  };
  
++#define Z63_SD_MAX_XFER_BYTES (34u * 1024u * 1024u)
++#define Z63_SD_ADMA2_MAX_DESCS 2048u
++#define Z63_SD_BUFFER_EXT_BASE 0x840000000ULL
++#define Z63_SD_BUFFER_EXT_SIZE 0x0c0000000ULL
++
 +static void z63_sd_update_irq(Z63StorageState *s, Z63SdFile *f)
 +{
 +    uint32_t st;
@@ -110,25 +110,64 @@ index 0025804..aa53aa2 100644
 +static bool z63_sd_bus_to_pa(Z63StorageState *s, uint32_t bus, uint64_t len,
 +                             bool write, hwaddr *pa)
 +{
++    if (len == 0) {
++        return false;
++    }
 +    if (bus < 0x40000000u) {
-+        *pa = bus;
-+        return true;
++        if ((uint64_t)bus + len <= 0x40000000ULL) {
++            *pa = bus;
++            return true;
++        }
++        return false;
 +    }
++    /* NoC group 12 provisions disjoint 128 MiB apertures for even (read) and
++     * odd (write) slots, and Z5II's driver resolves SD DMA buffers through
++     * sub_40CB8280 (even slots, e.g. 0x72d8xxxx) even for card-to-DRAM reads.
++     * Prefer the requested direction first, then fall back to the sibling
++     * direction before any flat DRAM fallback, and bounds-check the PA. */
 +    if (s->noc &&
-+        (z63_noc_translate(s->noc, 12, false, bus, len, pa) ||
-+         z63_noc_translate(s->noc, 12, true, bus, len, pa))) {
-+        return true;
++        (z63_noc_translate(s->noc, 12, write, bus, len, pa) ||
++         z63_noc_translate(s->noc, 12, !write, bus, len, pa))) {
++        if ((*pa >= Z63_DRAM_BASE &&
++             len <= Z63_DRAM_SIZE &&
++             *pa - Z63_DRAM_BASE <= Z63_DRAM_SIZE - len) ||
++            (*pa >= Z63_SD_BUFFER_EXT_BASE &&
++             len <= Z63_SD_BUFFER_EXT_SIZE &&
++             *pa - Z63_SD_BUFFER_EXT_BASE <= Z63_SD_BUFFER_EXT_SIZE - len)) {
++            return true;
++        }
++        return false;
 +    }
-+    if (bus < 0x80000000u &&
-+        (uint64_t)(bus - 0x40000000u) + len <= Z63_DRAM_SIZE) {
-+        *pa = Z63_DRAM_BASE + (bus - 0x40000000u);
-+        return true;
++    if (bus < 0x80000000u) {
++        uint64_t off = (uint64_t)(bus - 0x40000000u);
++        if (len <= Z63_DRAM_SIZE && off <= Z63_DRAM_SIZE - len) {
++            *pa = Z63_DRAM_BASE + off;
++            return true;
++        }
++        return false;
 +    }
-+    if (bus >= 0x80000000u) {
-+        *pa = 0x840000000ULL + (bus - 0x80000000u);
-+        return true;
++    {
++        uint64_t off = (uint64_t)(bus - 0x80000000u);
++        if ((uint64_t)bus + len <= 0x100000000ULL &&
++            len <= Z63_SD_BUFFER_EXT_SIZE &&
++            off <= Z63_SD_BUFFER_EXT_SIZE - len) {
++            *pa = Z63_SD_BUFFER_EXT_BASE + off;
++            return true;
++        }
 +    }
 +    return false;
++}
++
++static void z63_sd_read_card_data(Z63StorageState *s, bool was_app_cmd,
++                                  uint8_t cmd_idx, uint8_t *buf, size_t total)
++{
++    sdbus_read_data(&s->sdbus, buf, total);
++    if (was_app_cmd && cmd_idx == 22 && total == 4) {
++        /* QEMU hw/sd/sd.c sends sd->blk_written in host byte order; SD spec
++         * ACMD22 (SEND_NUM_WR_BLOCKS) is big-endian, and Z5II 0x4029becc
++         * byte-swaps the word with REV. Apply on both PIO and DMA paths. */
++        stl_be_p(buf, ldl_he_p(buf));
++    }
 +}
 +
 +static void z63_sd_auto_cmd12(Z63StorageState *s, Z63SdFile *f)
@@ -142,15 +181,38 @@ index 0025804..aa53aa2 100644
 +}
 +
 +static bool z63_sd_do_dma(Z63StorageState *s, Z63SdFile *f,
-+                          uint8_t cmd_idx, uint32_t arg,
++                          bool was_app_cmd, uint8_t cmd_idx, uint32_t arg,
 +                          bool is_read, size_t total)
 +{
-+    bool use_adma = s->dma_use_adma && (f->words[0x58 / 4] != 0);
-+    g_autofree uint8_t *buf = g_malloc(total);
++    /* Derive DMA mode from SDHCI Host Control 1 (+0x28 bits 4:3):
++     * 00b = SDMA, 10b = 32-bit ADMA2 (01b ADMA1 / 11b 64-bit ADMA2 rejected). */
++    unsigned dma_sel = (f->words[0x28 / 4] >> 3) & 3u;
++    bool use_adma;
 +    size_t done = 0;
 +
++    if (dma_sel == 2u) {
++        use_adma = true;
++    } else if (dma_sel == 0u) {
++        use_adma = false;
++    } else {
++        error_report("Z63_SD: unsupported Host Control 1 DMA select %u (hc1=0x%02x)",
++                     dma_sel, f->words[0x28 / 4] & 0xffu);
++        f->words[0x54 / 4] = 0x1u;
++        f->words[0x30 / 4] |= (1u << 25); /* ADMA error */
++        return false;
++    }
++
++    if (total == 0 || total > Z63_SD_MAX_XFER_BYTES) {
++        error_report("Z63_SD: DMA transfer size %zu exceeds bound %u",
++                     total, Z63_SD_MAX_XFER_BYTES);
++        f->words[0x54 / 4] = 0x4u;        /* ADMA length mismatch */
++        f->words[0x30 / 4] |= (1u << 25); /* ADMA error */
++        return false;
++    }
++
++    g_autofree uint8_t *buf = g_malloc(total);
 +    s->dma_count++;
-+    if (s->dma_count == 1 || (s->dma_count >= 16 && !(s->dma_count & (s->dma_count - 1)))) {
++    if (s->dma_count == 1 || (s->dma_count >= 8 && !(s->dma_count & (s->dma_count - 1)))) {
 +        error_report("Z63_SD: DMA #%" PRIu64 " CMD%u arg=0x%08x %s %zu B mode=%s (hc1=0x%02x sdma=0x%08x adma=0x%08x)",
 +                     s->dma_count, cmd_idx, arg, is_read ? "READ" : "WRITE",
 +                     total, use_adma ? "ADMA2" : "SDMA",
@@ -159,14 +221,19 @@ index 0025804..aa53aa2 100644
 +    }
 +
 +    if (is_read) {
-+        sdbus_read_data(&s->sdbus, buf, total);
-+        s->read_bytes += total;
++        z63_sd_read_card_data(s, was_app_cmd, cmd_idx, buf, total);
 +    }
 +
 +    if (use_adma) {
 +        /* 32-bit ADMA2: 8-byte descriptors at +0x58 */
 +        uint32_t desc_bus = f->words[0x58 / 4];
-+        for (unsigned step = 0; step < 1024; step++) {
++        bool end_seen = false;
++        bool adma_err = false;
++
++        if (desc_bus == 0) {
++            adma_err = true;
++        }
++        for (unsigned step = 0; !adma_err && step < Z63_SD_ADMA2_MAX_DESCS; step++) {
 +            hwaddr desc_pa;
 +            uint8_t raw[8];
 +            uint16_t attr, dlen;
@@ -174,8 +241,8 @@ index 0025804..aa53aa2 100644
 +
 +            if (!z63_sd_bus_to_pa(s, desc_bus, 8, false, &desc_pa)) {
 +                error_report("Z63_SD: ADMA2 desc bus 0x%08x unmapped", desc_bus);
-+                f->words[0x30 / 4] |= (1u << 25); /* ADMA error */
-+                return false;
++                adma_err = true;
++                break;
 +            }
 +            cpu_physical_memory_read(desc_pa, raw, 8);
 +            attr = lduw_le_p(raw);
@@ -183,7 +250,10 @@ index 0025804..aa53aa2 100644
 +            addr = ldl_le_p(raw + 4);
 +
 +            if (!(attr & 1u)) {
-+                break; /* invalid descriptor terminates */
++                error_report("Z63_SD: ADMA2 invalid descriptor at 0x%08x (attr=0x%04x)",
++                             desc_bus, attr);
++                adma_err = true;
++                break;
 +            }
 +            unsigned act = (attr >> 4) & 3u;
 +            if (act == 3) {
@@ -194,35 +264,47 @@ index 0025804..aa53aa2 100644
 +            if (act == 2) {
 +                /* TRAN */
 +                chunk = dlen ? dlen : 65536u;
-+                size_t n = MIN((size_t)chunk, total - done);
-+                if (n > 0) {
-+                    hwaddr data_pa;
-+                    if (!z63_sd_bus_to_pa(s, addr, n, is_read, &data_pa)) {
-+                        error_report("Z63_SD: ADMA2 data bus 0x%08x (%zu B) unmapped",
-+                                     addr, n);
-+                        f->words[0x30 / 4] |= (1u << 25);
-+                        return false;
-+                    }
-+                    if (is_read) {
-+                        cpu_physical_memory_write(data_pa, buf + done, n);
-+                    } else {
-+                        cpu_physical_memory_read(data_pa, buf + done, n);
-+                    }
-+                    done += n;
++                if ((size_t)chunk > total - done) {
++                    error_report("Z63_SD: ADMA2 descriptor length %u exceeds remaining %zu",
++                                 chunk, total - done);
++                    adma_err = true;
++                    break;
 +                }
++                hwaddr data_pa;
++                if (!z63_sd_bus_to_pa(s, addr, chunk, is_read, &data_pa)) {
++                    error_report("Z63_SD: ADMA2 data bus 0x%08x (%u B) unmapped",
++                                 addr, chunk);
++                    adma_err = true;
++                    break;
++                }
++                if (is_read) {
++                    cpu_physical_memory_write(data_pa, buf + done, chunk);
++                } else {
++                    cpu_physical_memory_read(data_pa, buf + done, chunk);
++                }
++                done += chunk;
 +            }
 +            desc_bus += 8;
 +            if (attr & 2u) {
++                end_seen = true;
 +                break; /* END */
 +            }
 +        }
 +        f->words[0x58 / 4] = desc_bus;
++        if (adma_err || !end_seen || done != total) {
++            error_report("Z63_SD: ADMA2 incomplete/error (err=%d end=%d done=%zu total=%zu)",
++                         adma_err, end_seen, done, total);
++            f->words[0x54 / 4] = (adma_err || !end_seen) ? 0x1u : 0x4u;
++            f->words[0x30 / 4] |= (1u << 25); /* ADMA error */
++            return false;
++        }
 +    } else {
 +        /* SDMA: flat buffer at +0x00 */
 +        uint32_t bus = f->words[0x00 / 4];
 +        hwaddr pa;
 +        if (!z63_sd_bus_to_pa(s, bus, total, is_read, &pa)) {
 +            error_report("Z63_SD: SDMA bus 0x%08x (%zu B) unmapped", bus, total);
++            f->words[0x54 / 4] = 0x1u;
 +            f->words[0x30 / 4] |= (1u << 25);
 +            return false;
 +        }
@@ -235,11 +317,13 @@ index 0025804..aa53aa2 100644
 +        f->words[0x00 / 4] = bus + (uint32_t)total;
 +    }
 +
-+    if (!is_read) {
++    if (is_read) {
++        s->read_bytes += done;
++    } else {
 +        sdbus_write_data(&s->sdbus, buf, total);
-+        s->write_bytes += total;
++        s->write_bytes += done;
 +    }
-+    return done > 0;
++    return done == total;
 +}
 +
 +static void z63_sd_exec_cmd(Z63StorageState *s, Z63SdFile *f, uint32_t v)
@@ -314,7 +398,7 @@ index 0025804..aa53aa2 100644
 +        size_t total = (size_t)blksize * blkcnt;
 +
 +        if (dma_en) {
-+            if (z63_sd_do_dma(s, f, cmd_idx, arg, is_read, total)) {
++            if (z63_sd_do_dma(s, f, was_app_cmd, cmd_idx, arg, is_read, total)) {
 +                if (auto_cmd == 1) {
 +                    z63_sd_auto_cmd12(s, f);
 +                }
@@ -324,6 +408,13 @@ index 0025804..aa53aa2 100644
 +                f->words[0x30 / 4] |= 0x0002u; /* Transfer Complete */
 +            }
 +        } else {
++            if (total > Z63_SD_MAX_XFER_BYTES) {
++                error_report("Z63_SD: PIO transfer size %zu exceeds bound %u",
++                             total, Z63_SD_MAX_XFER_BYTES);
++                f->words[0x30 / 4] |= (1u << 20); /* Data Timeout Error */
++                z63_sd_update_irq(s, f);
++                return;
++            }
 +            if (total > s->pio_cap) {
 +                s->pio_buf = g_realloc(s->pio_buf, total);
 +                s->pio_cap = total;
@@ -334,13 +425,7 @@ index 0025804..aa53aa2 100644
 +            s->pio_read = is_read;
 +            s->pio_auto_cmd12 = (auto_cmd == 1);
 +            if (is_read) {
-+                sdbus_read_data(&s->sdbus, s->pio_buf, total);
-+                if (was_app_cmd && cmd_idx == 22 && total == 4) {
-+                    /* QEMU's hw/sd/sd.c sends sd->blk_written in host byte
-+                     * order; SD spec ACMD22 (SEND_NUM_WR_BLOCKS) is big-endian,
-+                     * and Z5II 0x4029becc byte-swaps the word with REV. */
-+                    stl_be_p(s->pio_buf, ldl_he_p(s->pio_buf));
-+                }
++                z63_sd_read_card_data(s, was_app_cmd, cmd_idx, s->pio_buf, total);
 +                s->read_bytes += total;
 +                f->words[0x30 / 4] |= 0x0020u; /* Buffer Read Ready */
 +            } else {
@@ -354,7 +439,7 @@ index 0025804..aa53aa2 100644
  /* ------------------------------------------------------------------ */
  /* Classifiers. Each case carries the firmware address that justifies   */
  /* it; docs/storage-registers.md has the full table and the rest of the */
-@@ -417,6 +699,8 @@ static Z63SdClass z63_sdio_class(hwaddr off)
+@@ -417,6 +789,8 @@ static Z63SdClass z63_sdio_class(hwaddr off)
                                         * never written. The model performs
                                         * no ADMA, so the stored 0 -- no
                                         * error -- is the truthful answer.  */
@@ -363,7 +448,16 @@ index 0025804..aa53aa2 100644
      case 0x0fc: return Z63_SD_VERSION;
      case 0x100: return Z63_SD_CTRL;   /* vendor (F_SDH30_AHB_CONFIG's
                                         * offset): sub_402925BC clears bit 6
-@@ -585,6 +869,13 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
+@@ -576,7 +950,7 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
+      * bit 0, so the firmware does not stop in its card-access error path.
+      * This is a controller handshake, not card data. */
+     if (f->kind == Z63_SD_FILE_SDIO && off == 0xb4 &&
+-        (f->words[0x58 / 4] & 1u)) {
++        ((f->words[0x58 / 4] & 1u) || s->sdio_ready)) {
+         return (stored & ~0x3fu) | 0x11u;
+     }
+ 
+@@ -585,6 +959,13 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
          return stored;
  
      case Z63_SD_PRESENT:
@@ -377,7 +471,7 @@ index 0025804..aa53aa2 100644
          /* The declared empty-slot vector. See Z63_SD_PRESENT_EMPTY. */
          return Z63_SD_PRESENT_EMPTY;
  
-@@ -617,6 +908,9 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
+@@ -617,6 +998,9 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
          return stored;
  
      case Z63_SD_CAPS_LO:
@@ -387,7 +481,7 @@ index 0025804..aa53aa2 100644
          if (!s->caps_stub) {
              z63_stop_read(f->name, f->base + off, size);
              return 0;
-@@ -624,6 +918,9 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
+@@ -624,6 +1008,9 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
          return Z63_SD_CAPS_LO_STUB;
  
      case Z63_SD_CAPS_HI:
@@ -397,7 +491,7 @@ index 0025804..aa53aa2 100644
          if (!s->caps_stub) {
              z63_stop_read(f->name, f->base + off, size);
              return 0;
-@@ -665,12 +962,41 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
+@@ -665,12 +1052,41 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
          return stored;
  
      case Z63_SD_WO:
@@ -439,7 +533,7 @@ index 0025804..aa53aa2 100644
          /* Buffer Data Port. Answering this would mean inventing card data.
           * The empty-slot Present State keeps both PIO loops away from it,
           * so arriving here means something upstream changed. */
-@@ -678,6 +1004,9 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
+@@ -678,6 +1094,9 @@ static uint64_t z63_sd_read(void *opaque, hwaddr off, unsigned size)
          return 0;
  
      case Z63_SD_RESP:
@@ -449,16 +543,15 @@ index 0025804..aa53aa2 100644
          /* Response registers are card data; see Z63_SD_FIFO. */
          z63_stop_read(f->name, f->base + off, size);
          return 0;
-@@ -708,6 +1037,17 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
+@@ -708,6 +1127,16 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
      case Z63_SD_STRAP:
          *reg = v;
          f->written[off / 4] = true;
++        if (f->kind == Z63_SD_FILE_SDIO && off == 0x058 && (v & 1u)) {
++            f->s->sdio_ready = true;
++        }
 +        if (f->s->sd_attached && f->kind == Z63_SD_FILE_SDIO) {
-+            if (off == 0x000) {
-+                f->s->dma_use_adma = false;
-+            } else if (off == 0x058) {
-+                f->s->dma_use_adma = true;
-+            } else if (off == 0x00c) {
++            if (off == 0x00c) {
 +                z63_sd_exec_cmd(f->s, f, v);
 +            } else if (off == 0x034 || off == 0x038) {
 +                z63_sd_update_irq(f->s, f);
@@ -467,25 +560,29 @@ index 0025804..aa53aa2 100644
          return;
  
      case Z63_SD_CLOCK:
-@@ -719,6 +1059,17 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
+@@ -719,6 +1148,21 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
           * irrelevant. */
          *reg = v & ~Z63_SD_SWRESET_MASK;
          f->written[off / 4] = true;
 +        if (f->s->sd_attached && f->kind == Z63_SD_FILE_SDIO) {
 +            if (v & (1u << 24)) {
 +                f->words[0x30 / 4] = 0;
-+                f->s->pio_len = f->s->pio_pos = 0;
++                f->words[0x54 / 4] = 0;
++                f->s->pio_len = f->s->pio_pos = f->s->pio_blksize = 0;
++                f->s->pio_read = f->s->pio_auto_cmd12 = f->s->app_cmd = false;
 +                z63_sd_update_irq(f->s, f);
 +            } else if (v & (3u << 25)) {
-+                f->s->pio_len = f->s->pio_pos = 0;
++                f->s->pio_len = f->s->pio_pos = f->s->pio_blksize = 0;
++                f->s->pio_read = f->s->pio_auto_cmd12 = false;
 +                f->words[0x30 / 4] &= ~0xffff0000u;
++                f->words[0x54 / 4] = 0;
 +                z63_sd_update_irq(f->s, f);
 +            }
 +        }
          return;
  
      case Z63_SD_HC2:
-@@ -741,6 +1092,9 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
+@@ -741,6 +1185,9 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
           * bits it has handled. */
          *reg &= ~v;
          f->written[off / 4] = true;
@@ -495,7 +592,7 @@ index 0025804..aa53aa2 100644
          return;
  
      case Z63_SD_UHS2_RESET:
-@@ -761,8 +1115,27 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
+@@ -761,8 +1208,27 @@ static void z63_sd_write(void *opaque, hwaddr off, uint64_t value,
          return;
  
      case Z63_SD_FIFO:
@@ -525,10 +622,32 @@ index 0025804..aa53aa2 100644
          z63_stop_write(f->name, f->base + off, size, value);
          return;
  
-@@ -865,6 +1238,28 @@ static void z63_create_storage(Z63StorageState *s, Object *owner,
+@@ -814,6 +1280,16 @@ static void z63_storage_reset(Z63StorageState *s)
+         memset(s->file[i].words, 0, sizeof(s->file[i].words));
+         memset(s->file[i].written, 0, sizeof(s->file[i].written));
+     }
++    s->pio_len = s->pio_pos = s->pio_blksize = 0;
++    s->pio_read = s->pio_auto_cmd12 = false;
++    s->app_cmd = s->sdio_ready = false;
++    s->cmd_count = s->dma_count = s->read_bytes = s->write_bytes = 0;
++    if (s->sd_attached) {
++        if (s->irq) {
++            z63_set_irq(s->irq, 0, "sd-slot1");
++        }
++        bus_cold_reset(BUS(&s->sdbus));
++    }
+ }
+ 
+ static void z63_create_storage(Z63StorageState *s, Object *owner,
+@@ -865,6 +1341,34 @@ static void z63_create_storage(Z63StorageState *s, Object *owner,
      }
  }
  
++static void z63_storage_reset_cb(void *opaque)
++{
++    z63_storage_reset(opaque);
++}
++
 +static void z63_storage_attach_sd(Z63StorageState *s, DeviceState *parent_dev,
 +                                  const char *path, qemu_irq irq, Z63Noc *noc)
 +{
@@ -547,6 +666,7 @@ index 0025804..aa53aa2 100644
 +    s->noc = noc;
 +    s->sd_attached = true;
 +    s->caps_stub = true;
++    qemu_register_reset(z63_storage_reset_cb, s);
 +    error_report("Z63_SD: attached Slot 1 SD card image %s (%" PRId64 " bytes)",
 +                 path, blk_getlength(blk));
 +}
