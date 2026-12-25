@@ -148,6 +148,28 @@ scripts also run from this repository's copy when `Z5II_FW` and
   `snor_user_sensor_tables.py` writes the minimal record 0x63
   selector/parameter table. These are diagnostic inputs, not recovered
   calibration or per-unit data.
+- **CH+ continuous release is still a diagnostic model, not a firmware-native
+  chain.** On the tested CH+ path the firmware keeps `engine150c` at mask
+  `0x7f1f` and writes the release plan at `0xA03D20610` (CH+ 12-bit 71 ms,
+  14-bit 89 ms). Release event `0x40D000C` state 2 reaches `sub_4EF72A8`
+  through `sub_4E4F7FC`, `sub_4E03914/39E8` and `sub_4E016E0`, scheduling
+  27000 us / 45000 us timers after a common 44 ms offset (the 18 ms
+  difference matches 71 vs 89 ms). An opt-in `primary-d980-burst-model`
+  diagnostic in the working tree paces D980 requests/completions on exact
+  virtual `due_ns` grids (71 ms: 31 frames; 89 ms: 34 frames), but the
+  firmware's own release timer consumer does not yet emit the next D980
+  request: release state and flags at
+  `0xA03D29640/2964C/29694/29698` and status bits 0/67 remain blocked, and
+  the timer Ring `0xA04786C60` consumer was not observed. This model is not
+  part of the patch series.
+- **RawAdBits and release-settings diagnostics.** `RawAdBits` is DSID 0x0508
+  at `0xA03E9D010` (1 = 14-bit, 0 = 12-bit); the release interval table is
+  at `0xA02B7CC90` (CH+ 12-bit column offset +8, 14-bit +12). In the current
+  synthetic path RawAdBits does not propagate to interval selector
+  `0xA03D29688` (the 89 ms validation forces that bit). Real power-off
+  persists the whole settings block directly to SNOR (`0x480c88`), and
+  neither `0xA0294F278` nor `0xA02962684` suppresses the write; these are
+  diagnostic findings, not a new patch.
 - **Setting 0x208C** is an internal settings-manager item, not a raw
   live-view flag or a named menu setting: it lives in settings group 0x20
   (item 0x8C), has type 9 (u32), size 4, storage pointer `0xA03EB4D0C` and
