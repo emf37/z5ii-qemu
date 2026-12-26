@@ -1,0 +1,98 @@
+From 94f3a047bb6c2c983b98251192f78afa8298c2de Mon Sep 17 00:00:00 2001
+From: ye602a <48172733+ye602a@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:32:58 +0800
+Subject: [PATCH] Z5II: improve synthetic MCU key transport pacing, key codes,
+ and RX edge retry
+
+Make synthetic MCU peer menu navigation reliable on Z5II C 1.20:
+
+- Pace Z63_MCU_STEP_NS from 50 us to 5 ms so handshake edges do not outrun
+  guest serial RX handling.
+- Add "center" (0x2a) and "i" (0x48) key codes and emit normal key reports
+  (type 2, key[15] = 6) matching z5ii_qemu_ui.py.
+- Gate outgoing frame dequeue on the guest RX EXTI line being armed, and
+  reassert the same pending frame (up to 8 retries at 50 ms intervals) if an
+  edge was consumed with no serial clocks.
+---
+ hw/arm/nikon-z63-mcu.h | 36 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-mcu.h b/hw/arm/nikon-z63-mcu.h
+index 9aa4414..adde3af 100644
+--- a/hw/arm/nikon-z63-mcu.h
++++ b/hw/arm/nikon-z63-mcu.h
+@@ -160,7 +160,7 @@
+ #define Z63_MCU_INST_TX     0       /* EXPEED -> MCU */
+ #define Z63_MCU_INST_RX     1       /* MCU -> EXPEED */
+ #define Z63_MCU_WORD_NS     2000    /* per clocking step, a choice */
+-#define Z63_MCU_STEP_NS     50000   /* handshake edges, a choice */
++#define Z63_MCU_STEP_NS     5000000   /* handshake edges, a choice */
+ #define Z63_MCU_LOG_FRAMES  400
+ #define Z63_MCU_SETTLE_NS   (3 * NANOSECONDS_PER_SECOND) /* a choice */
+ 
+@@ -201,6 +201,8 @@ typedef struct Z63Mcu {
+     bool in_complete;               /* waiting to raise the done edge */
+     uint8_t out[Z63_MCU_FRAME];
+     unsigned out_pos;
++    unsigned rx_retries;
++    int64_t rx_next_edge;
+     bool out_busy;
+     GQueue *queue;                  /* frames waiting to go out */
+     QEMUTimer *clock_timer, *step_timer, *power_timer;
+@@ -344,7 +346,7 @@ static const struct {
+ } z63_mcu_key_bytes[] = {
+     { "half", 0x07 }, { "full", 0x08 }, { "movie", 0x09 }, { "af-on", 0x1b },
+     { "right", 0x22 }, { "left", 0x23 }, { "up", 0x24 }, { "down", 0x25 },
+-    { "fn", 0x3b }, { "fn2", 0x3c }, { "fn3", 0x3d }, { "menu", 0x43 },
++    { "fn", 0x3b }, { "fn2", 0x3c }, { "fn3", 0x3d }, { "menu", 0x43 }, { "center", 0x2a }, { "i", 0x48 },
+     { "play", 0x44 }, { "delete", 0x45 }, { "ok", 0x4a }, { "disp", 0x53 },
+ };
+ 
+@@ -376,7 +378,9 @@ static bool z63_mcu_keys(Z63Mcu *m, const char *list, Error **errp)
+             key[0x07] = 1;              /* a full press holds half too */
+         }
+     }
+-    z63_mcu_send(m, 2, 1, key, sizeof(key));
++    /* Match normal key reports (type 2, byte 15 = 6), including release. */
++    key[15] = 6;
++    z63_mcu_send(m, 2, 2, key, sizeof(key));
+     z63_mcu_schedule(m);
+     error_report("Z63_MCU: key report sent, held: %s",
+                  list && *list ? list : "(none)");
+@@ -600,7 +604,33 @@ static void z63_mcu_step(void *opaque)
+         m->tx_ready = true;
+         z63_mcu_lines(m);
+     }
++    const uint32_t rx = 1u << Z63_MCU_LINE_RX;
++    const bool armed = (m->ext->edge[0] & rx) && (m->ext->polarity[0] & rx) &&
++                       !((m->ext->mask[0] | m->ext->pending[0]) & rx);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    if (m->out_busy && m->rx_ready && !m->out_pos && m->rx_retries < 8) {
++        if (now >= m->rx_next_edge) {
++            if (armed && !m->sio->pio[Z63_MCU_INST_RX].tx_queued) {
++                /* A consumed edge with no serial clocks: reassert the same
++                 * frame without dequeuing or restarting a partial transfer. */
++                m->rx_ready = false;
++                z63_mcu_lines(m);
++                m->rx_ready = true;
++                z63_mcu_lines(m);
++                m->rx_retries++;
++            }
++            m->rx_next_edge = now + 50000000;
++        }
++        timer_mod(m->step_timer, m->rx_next_edge);
++    }
+     if (!m->out_busy && m->in_pos == 0 && !g_queue_is_empty(m->queue)) {
++        if (!armed) {
++            z63_mcu_schedule(m);
++            return;
++        }
++        m->rx_retries = 0;
++        m->rx_next_edge = now + 50000000;
++        timer_mod(m->step_timer, m->rx_next_edge);
+         uint8_t *f = g_queue_pop_head(m->queue);
+ 
+         memcpy(m->out, f, Z63_MCU_FRAME);
+-- 
+2.43.0
+
