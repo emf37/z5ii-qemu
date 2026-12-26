@@ -11,18 +11,18 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     80 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     81 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0080 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0081 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
-still-capture front-request, CH+ diagnostic burst-pacing and SD Slot 1 storage
-patches. The commands below run from the
+still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage and
+board/UI fix patches. The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -515,6 +515,14 @@ the unreliable idle-breakpoint race.
   backed by QEMU `TYPE_SD_CARD` (`SDBus`) with SDHCI 3.0 PIO/SDMA/32-bit
   ADMA2 transfers, Z5II `ACMD51` empty-FIFO tolerance (`0x4029bf0c..0x4029bf38`),
   and SD-spec big-endian `ACMD22` (`0x4029becc`).
+- Patch `0081` fixes the Z5II portrait op-2 scanout mapping (960x1280 to
+  1280x960 with unit-step 2048/-2048), splits I2C bank 3 address `0x48` into
+  a minimal two-register 12-bit ambient-temperature stand-in instead of
+  aliasing the touch controller at `0x38`, composes
+  `z63_gpio_board_inputs()` on the synthetic MCU-peer GPIO read path so board
+  inputs such as Slot 2 card-detect stay preserved, and writes the single-byte
+  APPLV flag at `0x0A034363E2` as one byte. Contributed by
+  [@ye602a](https://github.com/ye602a).
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -541,6 +549,7 @@ the unreliable idle-breakpoint race.
 | 0078 | Z5II: arm the still capture frame on front mode 2 to 3 |
 | 0079 | Z5II: photo/video lever, 1080p video plane and D980 burst model |
 | 0080 | Z5II: Slot 1 SDHCI 3.0 / ADMA2 / SDBus card backend (`-machine sd-card=`) |
+| 0081 | Z5II: fix portrait op-2 scanout, I2C temp sensor, GPIO board inputs, and 1-byte APPLV flag |
 
 ## Acknowledgements
 
