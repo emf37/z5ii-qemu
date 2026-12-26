@@ -11,17 +11,18 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     78 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     79 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0078 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0079 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
-key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint and
-still-capture front-request patches. The commands below run from the
+key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
+still-capture front-request and CH+ diagnostic burst-pacing patches. The
+commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -154,14 +155,14 @@ scripts also run from this repository's copy when `Z5II_FW` and
   14-bit 89 ms). Release event `0x40D000C` state 2 reaches `sub_4EF72A8`
   through `sub_4E4F7FC`, `sub_4E03914/39E8` and `sub_4E016E0`, scheduling
   27000 us / 45000 us timers after a common 44 ms offset (the 18 ms
-  difference matches 71 vs 89 ms). An opt-in `primary-d980-burst-model`
-  diagnostic in the working tree paces D980 requests/completions on exact
-  virtual `due_ns` grids (71 ms: 31 frames; 89 ms: 34 frames), but the
-  firmware's own release timer consumer does not yet emit the next D980
+  difference matches 71 vs 89 ms). Patch `0079` adds an opt-in
+  `primary-d980-burst-model` diagnostic that paces D980 requests/completions
+  on exact virtual `due_ns` grids (71 ms: 31 frames; 89 ms: 34 frames), but
+  the firmware's own release timer consumer does not yet emit the next D980
   request: release state and flags at
   `0xA03D29640/2964C/29694/29698` and status bits 0/67 remain blocked, and
-  the timer Ring `0xA04786C60` consumer was not observed. This model is not
-  part of the patch series.
+  the timer Ring `0xA04786C60` consumer was not observed. This remains a
+  QEMU-side diagnostic pacing model, not a firmware-native release chain.
 - **RawAdBits and release-settings diagnostics.** `RawAdBits` is DSID 0x0508
   at `0xA03E9D010` (1 = 14-bit, 0 = 12-bit); the release interval table is
   at `0xA02B7CC90` (CH+ 12-bit column offset +8, 14-bit +12). In the current
@@ -221,7 +222,7 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 78-patch series builds
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 79-patch series builds
 with the commands above.
 
 `--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
@@ -484,6 +485,13 @@ the unreliable idle-breakpoint race.
 - Patch `0078` adds `primary-d980-source-bit0-model` for the Z5II front
   mode2→3 still-capture sequence that never writes source bitmap `0x200`,
   enables it in `z5ii_liveview.py`, and adds CPU/PC to the 150c control trace.
+- Patch `0079` drives the ex2270 photo/video lever through matrix row 3
+  column 0 (key id `0x2e`), accepts the Z5II 120 video job's alternate
+  internal plane base `0xe000e100` for 1920x1080, and adds the opt-in
+  `primary-d980-burst-model` CH+ diagnostic pacing model. The model reads the
+  firmware release-plan fields `0xA03D20628/0xA03D2062C` and produces 31/34
+  frames at exact 71/89 ms virtual `due_ns` grids; the firmware-native
+  `engine150c 0x7f1f` chain and timer-ring consumer remain unresolved.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -508,6 +516,7 @@ the unreliable idle-breakpoint race.
 | 0076 | Z5II: complete SD host ready status and empty-second-slot detect |
 | 0077 | Z5II: paint black-alpha playback paths into YUV targets |
 | 0078 | Z5II: arm the still capture frame on front mode 2 to 3 |
+| 0079 | Z5II: photo/video lever, 1080p video plane and D980 burst model |
 
 ## Acknowledgements
 

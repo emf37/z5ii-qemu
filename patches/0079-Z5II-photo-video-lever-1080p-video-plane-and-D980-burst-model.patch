@@ -1,0 +1,288 @@
+From 240354469b2f2dcf68ff3a199df0de2d23cd5f15 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150561+emf37@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:51:28 +0800
+Subject: [PATCH] Z5II: photo/video lever, 1080p video plane and D980 burst
+ model
+
+Drive the ex2270 photo/video lever through matrix row 3 column 0 (key id 0x2e) instead of the Z 6III expander, and accept the Z5II 120 video job alternate internal plane base 0xe000e100 for 1920x1080.
+
+Add the opt-in primary-d980-burst-model diagnostic for CH+ continuous release. After the first D980 frame it counts request/completions without packing pixels, restores pending 0x4000000, cycles the four slots, and schedules subsequent D980 requests from the firmware release-plan fields 0xA03D20628/0xA03D2062C on a virtual deadline grid. Verified with CH+ 12-bit (plan 71/71 ms, 31 frames/31 requests) and forced 14-bit selector=1 (plan 89/89 ms, 34/34), with consecutive due_ns deltas exactly 71,000,000 ns and 89,000,000 ns respectively (18 ms difference).
+
+This is a QEMU-side diagnostic pacing model, not proof of the firmware-native engine150c 0x7f1f release chain or the 0x40D000C timer-ring consumer. Firmware release state at 0xA03D29640/2964C/29694/29698 and status bits 0/67 remain unresolved blockers for firmware-originated next-shot requests.
+---
+ hw/arm/nikon-z63-mcukeys.h | 11 ++++--
+ hw/arm/nikon-z63-z9lab.c   | 54 ++++++++++++++++++++++++----
+ hw/arm/nikon-z9-d980.h     | 73 ++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 127 insertions(+), 11 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-mcukeys.h b/hw/arm/nikon-z63-mcukeys.h
+index 4f78dda7d..aa4c8ad8b 100644
+--- a/hw/arm/nikon-z63-mcukeys.h
++++ b/hw/arm/nikon-z63-mcukeys.h
+@@ -407,8 +407,15 @@ static bool z63_mcuin_token(Z63Stm32 *m, const char *token, bool apply,
+             return false;
+         }
+         if (apply) {
+-            z63_stm32_expander_set(m, Z63_MCU_LEVER_EXPANDER,
+-                                   Z63_MCU_LEVER_BIT, video);
++            /* Z5II (ex2270): the lever is matrix cell row 3 column 0
++             * (key id 0x2e, raw level in family2 kind 1 report byte 0x2e).
++             * The Z 6III instead reads expander 0x23 bit 10. */
++            if (m->key_z5ii) {
++                m->key_matrix[3][0] = video;
++            } else {
++                z63_stm32_expander_set(m, Z63_MCU_LEVER_EXPANDER,
++                                       Z63_MCU_LEVER_BIT, video);
++            }
+         }
+         return true;
+     }
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index 1e9cbd33d..1282220fd 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -727,7 +727,13 @@ struct NikonZ9State {
+     uint32_t primary_metadata14c_input;
+     uint64_t primary_metadata14c_reads;
+     bool primary_d980_single_model, primary_d980_single_armed, primary_d980_live_single_model;
++    bool primary_d980_burst_model;
+     QEMUTimer *primary_d980_single_timer;
++    QEMUTimer *primary_d980_burst_timer;
++    int64_t primary_d980_burst_last_request_ns;
++    int64_t primary_d980_burst_next_due_ns;
++    uint32_t primary_d980_burst_interval_ms;
++    uint64_t primary_d980_burst_release_arms;
+     uint64_t primary_d980_input_epoch, primary_d980_single_epoch, primary_d980_single_frames;
+     uint64_t primary_d980_single_cancelled, primary_d980_single_requests;
+     unsigned primary_d980_single_attempts;
+@@ -7180,6 +7186,7 @@ static void raw_source_boundary_tick(NikonZ9State *s);
+ static void primary_d980_tick(NikonZ9State *s);
+ static void primary_d980_single_cancel(NikonZ9State *s);
+ static void primary_d980_single_arm(NikonZ9State *s);
++static void primary_d980_burst_tick(void *opaque);
+ 
+ /* This explicitly selected finite input owns the RAW data and its source
+  * notification until original stop/reset. A free-running counter clock
+@@ -10825,6 +10832,21 @@ static void set_primary_d980_single_model(Object *obj, bool value, Error **errp)
+     s->primary_d980_single_model = value;
+ }
+ 
++static bool get_primary_d980_burst_model(Object *obj, Error **errp)
++{
++    return NIKON_Z9_LAB(obj)->primary_d980_burst_model;
++}
++
++static void set_primary_d980_burst_model(Object *obj, bool value, Error **errp)
++{
++    NikonZ9State *s = NIKON_Z9_LAB(obj);
++    if (s->image_ram.ram || s->image_ram.rom_device) {
++        error_setg(errp, "primary-d980-burst-model is immutable after realization");
++        return;
++    }
++    s->primary_d980_burst_model = value;
++}
++
+ static char *get_primary_d980_single_state(Object *obj, Error **errp)
+ {
+     NikonZ9State *s = NIKON_Z9_LAB(obj);
+@@ -11769,12 +11791,14 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
+     } else {
+         return false;
+     }
+-    fprintf(stderr, "Z9_150C_STOP cpu=%d pc=%" PRIx64 " addr=%" HWADDR_PRIx " value=%" PRIx64
+-            " requested=%x stopped=%x pending=%x active=%x; no pixel work\n",
+-            current_cpu ? current_cpu->cpu_index : -1,
+-            current_cpu ? ARM_CPU(current_cpu)->env.pc : 0,
+-            addr, value, s->engine150c_stop_requested, s->engine150c_stop_done,
+-            s->engine150c_stop_pending, s->engine150c_active);
++    if (!s->primary_d980_burst_model) {
++        fprintf(stderr, "Z9_150C_STOP cpu=%d pc=%" PRIx64 " addr=%" HWADDR_PRIx " value=%" PRIx64
++                " requested=%x stopped=%x pending=%x active=%x; no pixel work\n",
++                current_cpu ? current_cpu->cpu_index : -1,
++                current_cpu ? ARM_CPU(current_cpu)->env.pc : 0,
++                addr, value, s->engine150c_stop_requested, s->engine150c_stop_done,
++                s->engine150c_stop_pending, s->engine150c_active);
++    }
+     return true;
+ invalid:
+     if (addr==0x150c000c && s->video_forced_stop_model && (value&0xc000)) {
+@@ -14625,7 +14649,10 @@ static bool engine1543_video_ready(NikonZ9State *s, unsigned j)
+     /* Original486 uses the second observed internal bank topology.
+      * Neither token represents CPU RAM; all four rows must agree. */
+     uint64_t alternate = c[0x280/4] | ((uint64_t)c[0x284/4] << 32);
+-    if (alternate != UINT64_C(0xe000f780) && alternate != UINT64_C(0xe0043800)) {
++    /* Z5II 120 video mode posts 1920x1080 (a38=0x1700) with alternate
++     * internal plane base 0xe000e100; the ZR profiles use f780/43800. */
++    if (alternate != UINT64_C(0xe000f780) && alternate != UINT64_C(0xe0043800) &&
++        alternate != UINT64_C(0xe000e100)) {
+         return false;
+     }
+     const uint64_t bases[4] = {
+@@ -21690,6 +21717,10 @@ static G_GNUC_UNUSED void nikon_z9_init(MachineState *machine)
+         error_report("primary-d980-prepared-start-model requires single frame model");
+         exit(1);
+     }
++    if (s->primary_d980_burst_model && !s->primary_d980_single_model) {
++        error_report("primary-d980-burst-model requires single frame model");
++        exit(1);
++    }
+     if (s->primary_d980_source_bit0_model && !s->primary_d980_single_model) {
+         error_report("primary-d980-source-bit0-model requires single frame model");
+         exit(1);
+@@ -21705,6 +21736,9 @@ static G_GNUC_UNUSED void nikon_z9_init(MachineState *machine)
+             exit(1);
+         }
+         s->primary_d980_single_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, primary_d980_single_tick, s);
++        if (s->primary_d980_burst_model) {
++            s->primary_d980_burst_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, primary_d980_burst_tick, s);
++        }
+     }
+     if (s->primary_reset_idle_stop_model && !s->primary_stopped_source_reset_model) {
+         error_report("primary-reset-idle-stop-model requires stopped-source reset model");
+@@ -22361,6 +22395,7 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
+     object_class_property_add_str(oc, "yuvcmp-config-state", get_yuvcmp_config_state, NULL);
+     object_class_property_add_bool(oc, "yuvcmp-channels-model", get_yuvcmp_channels_model, set_yuvcmp_channels_model);
+     object_class_property_add_bool(oc, "primary-d980-single-frame-model", get_primary_d980_single_model, set_primary_d980_single_model);
++    object_class_property_add_bool(oc, "primary-d980-burst-model", get_primary_d980_burst_model, set_primary_d980_burst_model);
+     object_class_property_add_str(oc, "primary-d980-single-frame-state", get_primary_d980_single_state, NULL);
+     object_class_property_add_bool(oc, "primary-d980-source-notify-model", get_primary_d980_source_notify_model, set_primary_d980_source_notify_model);
+     object_class_property_add_str(oc, "primary-d980-source-notify-state", get_primary_d980_source_notify_state, NULL);
+@@ -22613,6 +22648,7 @@ static void nikon_z9_finalize(Object *obj)
+     g_free(s->primary_d980_cache);
+     g_free(s->video_raw_packet_extra);
+     if (s->primary_d980_single_timer) { timer_free(s->primary_d980_single_timer); }
++    if (s->primary_d980_burst_timer) { timer_free(s->primary_d980_burst_timer); }
+     if (s->raw_pipeline_timer) {
+         timer_free(s->raw_pipeline_timer);
+     }
+@@ -23446,6 +23482,10 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
+     if (s->primary_d980_single_model) {
+         s->primary_d980_single_timer =
+             timer_new_ns(QEMU_CLOCK_VIRTUAL, primary_d980_single_tick, s);
++        if (s->primary_d980_burst_model) {
++            s->primary_d980_burst_timer =
++                timer_new_ns(QEMU_CLOCK_VIRTUAL, primary_d980_burst_tick, s);
++        }
+     }
+     /* The multi-IO timer block (0x0e000000/0x0e001000), wired as
+      * ../z9-qemu's machine init wires it: channel n on INTID 0x9b + n. This
+diff --git a/hw/arm/nikon-z9-d980.h b/hw/arm/nikon-z9-d980.h
+index 477b67066..747268399 100644
+--- a/hw/arm/nikon-z9-d980.h
++++ b/hw/arm/nikon-z9-d980.h
+@@ -92,6 +92,8 @@ static uint8_t *primary_d980_pack14(const NikonRawPixels *p,
+     return pixels;
+ }
+ 
++static void primary_d980_burst_schedule_next(NikonZ9State *s);
++
+ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
+ {
+     if (video_raw_descriptor(s)) {
+@@ -107,7 +109,8 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
+     }
+     if (!s->primary_d980_stream_model || (!single_input && !s->event_timing_active) ||
+         s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
+-        (s->engine_150c_init[0x18 / 4] & 0x4000) || s->primary_d980_pending) {
++        (s->engine_150c_init[0x18 / 4] & 0x4000) ||
++        (s->primary_d980_pending && !s->primary_d980_burst_model)) {
+         return false;
+     }
+     unsigned w, h, pitch, slot = s->primary_d980_slot;
+@@ -125,6 +128,19 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
+         unknown_access(s, 0x150d9800, s->primary_d980_latched[0], 4, true);
+         return false;
+     }
++    if (s->primary_d980_burst_model) {
++        /* Minimal burst timing model: count the request/completion without
++         * spending host CPU time packing and writing 36 MiB of pixels. */
++        s->primary_d980_frames++;
++        s->primary_d980_bytes += (uint64_t)pitch * h;
++        s->primary_d980_last_encoded = encoded;
++        s->primary_d980_last_physical = physical;
++        s->primary_d980_slot = (slot + 1) & 3;
++        s->primary_d980_pending = 0x4000000;
++        engine150c_stop_irq_update(s);
++        primary_d980_burst_schedule_next(s);
++        return true;
++    }
+     if (!s->primary_d980_cache || w != s->primary_d980_cache_width ||
+         h != s->primary_d980_cache_height || pitch != s->primary_d980_cache_stride || s->primary_d980_latched[0] != s->primary_d980_cache_format) {
+         g_free(s->primary_d980_cache);
+@@ -218,7 +234,8 @@ static void primary_d980_single_tick(void *opaque)
+         /* Z5II 120 firmware: front mode2->3 arms the still while group 3
+          * keeps only its ordinary bit 0; it never writes source bitmap 0x200. */
+         (s->z63_still && s->primary_d980_source_bit0_model &&
+-         (s->event_control_1508[3] & 1));
++         (s->event_control_1508[3] & 1)) ||
++        (s->primary_d980_burst_model && (s->engine150c_active & 0x4000));
+     if (source_ready &&
+         primary_d980_receive(s, true)) {
+         s->primary_d980_single_armed = false;
+@@ -270,11 +287,63 @@ static void primary_d980_single_arm(NikonZ9State *s)
+     s->primary_d980_single_armed = true;
+     s->primary_d980_single_attempts = 0;
+     s->primary_d980_single_requests++;
++    if (s->primary_d980_burst_model) {
++        s->primary_d980_burst_last_request_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        s->primary_d980_burst_release_arms++;
++    }
+     primary_d980_input_trace(s, "arm", 0, 0);
+     timer_mod(s->primary_d980_single_timer,
+               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+ }
+ 
++static uint32_t primary_d980_burst_plan_ms(NikonZ9State *s)
++{
++    uint32_t raw = 0, adjusted = 0;
++    cpu_physical_memory_read(0xA03D20628, &raw, 4);
++    cpu_physical_memory_read(0xA03D2062C, &adjusted, 4);
++    uint32_t ms = (adjusted >= 10 && adjusted <= 1000) ? adjusted :
++                  ((raw >= 10 && raw <= 1000) ? raw : 71);
++    s->primary_d980_burst_interval_ms = ms;
++    return ms;
++}
++
++static void primary_d980_burst_tick(void *opaque)
++{
++    NikonZ9State *s = opaque;
++    if (!s->primary_d980_burst_model || !s->primary_d980_single_model) {
++        return;
++    }
++    fprintf(stderr, "Z9_D980_BURST_REQUEST ns=%" PRId64
++            " interval_ms=%u frames=%" PRIu64 " requests=%" PRIu64 "\n",
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
++            s->primary_d980_burst_interval_ms,
++            s->primary_d980_frames, s->primary_d980_single_requests);
++    primary_d980_single_arm(s);
++}
++
++static void primary_d980_burst_schedule_next(NikonZ9State *s)
++{
++    if (!s->primary_d980_burst_model || !s->primary_d980_burst_timer ||
++        !s->primary_d980_burst_last_request_ns) {
++        return;
++    }
++    uint32_t ms = primary_d980_burst_plan_ms(s);
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t step = (int64_t)ms * 1000000;
++    int64_t base = s->primary_d980_burst_next_due_ns ?
++                   s->primary_d980_burst_next_due_ns :
++                   s->primary_d980_burst_last_request_ns;
++    int64_t due = base + step;
++    if (due <= now) {
++        due += ((now - due) / step + 1) * step;
++    }
++    s->primary_d980_burst_next_due_ns = due;
++    timer_mod(s->primary_d980_burst_timer, due);
++    fprintf(stderr, "Z9_D980_BURST_SCHEDULE due_ns=%" PRId64
++            " now_ns=%" PRId64 " interval_ms=%u frames=%" PRIu64 "\n",
++            due, now, ms, s->primary_d980_frames);
++}
++
+ static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
+                                     uint32_t previous, uint32_t value)
+ {
+-- 
+2.43.0
+
