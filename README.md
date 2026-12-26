@@ -11,18 +11,18 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     81 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     82 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0081 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0082 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
-still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage and
-board/UI fix patches. The commands below run from the
+still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
+board/UI and synthetic-MCU transport fix patches. The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -523,6 +523,12 @@ the unreliable idle-breakpoint race.
   inputs such as Slot 2 card-detect stay preserved, and writes the single-byte
   APPLV flag at `0x0A034363E2` as one byte. Contributed by
   [@ye602a](https://github.com/ye602a).
+- Patch `0082` improves the synthetic MCU peer's key transport: handshake
+  pacing moves from 50 us to 5 ms, the RX edge is retried up to eight times
+  at 50 ms intervals only when the guest EXTI is armed without serial clocks,
+  `center`/`i` key codes are added, and key reports use route 2 with
+  `key[15] = 6` to match `z5ii_qemu_ui.py`. Contributed by
+  [@ye602a](https://github.com/ye602a).
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -550,6 +556,7 @@ the unreliable idle-breakpoint race.
 | 0079 | Z5II: photo/video lever, 1080p video plane and D980 burst model |
 | 0080 | Z5II: Slot 1 SDHCI 3.0 / ADMA2 / SDBus card backend (`-machine sd-card=`) |
 | 0081 | Z5II: fix portrait op-2 scanout, I2C temp sensor, GPIO board inputs, and 1-byte APPLV flag |
+| 0082 | Z5II: improve synthetic MCU key transport pacing, key codes, and RX edge retry |
 
 ## Acknowledgements
 
