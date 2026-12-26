@@ -124,6 +124,36 @@ scripts also run from this repository's copy when `Z5II_FW` and
 
 ### What does not work yet
 
+Open items, in priority order:
+
+1. **Firmware-native CH+ continuous capture** — the `engine150c` mask `0x7f1f`
+   completion/release chain, the firmware release-timer consumer, and the
+   natural next D980 request are not closed yet. The current multi-frame path
+   is only the opt-in `primary-d980-burst-model` diagnostic.
+2. **Natural single still release** — a key-only release reaches the first
+   D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
+   write-back currently require injecting the still job events `0x4110004`,
+   `0x4110008` and `0x40D000D` through GDB.
+3. **Live View resume after a still capture** — not automatic yet.
+4. **Z5II movie recording and video streaming** — the shared Z 6III video
+   models still need Z5II adaptation and validation; video output is 0 frames
+   with the models disabled.
+5. **USB, real lens protocol and Wi-Fi/Bluetooth** — still incomplete; lens
+   communication currently relies on the synthetic `lens=on` replies where
+   used.
+6. **Product meaning of setting `0x208C`, feature flags 77/78 and event 40** —
+   internal mechanism is traced, but the user-facing feature name is unknown.
+7. **Real sensor/calibration data** — live-view uses the synthetic `NZ9RAW1`
+   bars, record 0x63 is a minimal declared table, and SNOR_USER is synthetic
+   rather than recovered factory data.
+8. **Dedicated UI/visual regression for recent fixes** — patch `0081` is
+   compiled and passes the SD regression, but the portrait op-2 scanout and
+   I2C/GPIO/APPLV fixes have not had a dedicated menu/screenshot comparison;
+   patch `0082` is checked at the synthetic key-frame level, with a full
+   synthetic-peer menu navigation capture still pending.
+
+Detailed findings and limits:
+
 - **Live-view parameter data is synthetic.** Normal boot now starts the
   firmware's own live-view path without GDB, but record 0x63's parameter
   table is still a minimal declared fill, not recovered calibration. The
@@ -177,9 +207,10 @@ scripts also run from this repository's copy when `Z5II_FW` and
   `primary-d980-burst-model` diagnostic that paces D980 requests/completions
   on exact virtual `due_ns` grids (71 ms: 31 frames; 89 ms: 34 frames), but
   the firmware's own release timer consumer does not yet emit the next D980
-  request: release state and flags at
-  `0xA03D29640/2964C/29694/29698` and status bits 0/67 remain blocked, and
-  the timer Ring `0xA04786C60` consumer was not observed. This remains a
+  request: the release evaluator stalls with `0xA03D205F4 == 0x10000`,
+  release state and flags at `0xA03D29640/2964C/29694/29698` and status bits
+  0/67 remain blocked, and the timer Ring `0xA04786C60` / `LENSCMDS` event
+  consumer was not observed to post the next board event. This remains a
   QEMU-side diagnostic pacing model, not a firmware-native release chain.
 - **RawAdBits and release-settings diagnostics.** `RawAdBits` is DSID 0x0508
   at `0xA03E9D010` (1 = 14-bit, 0 = 12-bit); the release interval table is
