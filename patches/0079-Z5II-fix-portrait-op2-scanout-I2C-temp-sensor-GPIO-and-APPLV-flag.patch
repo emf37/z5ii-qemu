@@ -1,0 +1,169 @@
+From a9c16b82462b1cd427accbb6e6aa0f6131afced3 Mon Sep 17 00:00:00 2001
+From: ye602a <48172733+ye602a@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:32:57 +0800
+Subject: [PATCH] Z5II: fix portrait op-2 scanout, I2C temp sensor, GPIO board
+ inputs, and 1-byte APPLV flag
+
+Fix four Z5II C 1.20 native menu / UI bring-up issues observed on unmodified
+firmware under QEMU:
+
+1. hw/arm/nikon-z63-gfx.h: accept 90-degree transposed unit-step op-2 layer
+   commits (960x1280 -> 1280x960, vstep=2048, hstep=-2048) issued by the
+   unmodified VR/menu scanout path without relaxing other orientation checks.
+2. hw/arm/nikon-z63.c: separate I2C bank 3 address 0x48 into a minimal
+   2-register 12-bit ambient temperature stand-in instead of aliasing it to
+   the touch controller at 0x38, avoiding bogus thermal reads.
+3. hw/arm/nikon-z63.c: compose z63_gpio_board_inputs() on the mcu_peer GPIO
+   read path so port 3 bit 1 (empty Slot 2 card-detect from patch 0076) is
+   preserved when the synthetic MCU peer is active.
+4. hw/arm/nikon-z63.c: write 1 byte (not 4 bytes) to the single-byte APPLV
+   flag at 0x0A034363E2 (+0x7a) so the three adjacent bytes are not clobbered.
+---
+ hw/arm/nikon-z63-gfx.h | 12 ++++++++-
+ hw/arm/nikon-z63.c     | 56 ++++++++++++++++++++++++++++++++++++------
+ 2 files changed, 60 insertions(+), 8 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-gfx.h b/hw/arm/nikon-z63-gfx.h
+index 823aecd..87451ac 100644
+--- a/hw/arm/nikon-z63-gfx.h
++++ b/hw/arm/nikon-z63-gfx.h
+@@ -2430,7 +2430,13 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+     if (c48[0x2a] != c48[0x2b] && c48[0x2b] != 0xffffffffu) {
+         return "two different op 2 alpha planes (0x48 0x2a / 0x2b)";
+     }
+-    if (vstep >= 0 || hstep <= 0) {
++    /* Unmodified Z5II VR/menu scanout selects a 90-degree transposed
++     * unit-step layer commit (960x1280 -> 1280x960, vstep=2048, hstep=-2048).
++     * Handle this exact case without relaxing other orientation/crop checks. */
++    bool portrait = sw == 960 && sh == 1280 && tw == sh && th == sw &&
++                    vstep == 2048 && hstep == -2048 && p[7] == (sh - 1) * 2048 &&
++                    !p[0] && !p[2] && !p[5] && !p[6] && !p[8] && p[10] == 10;
++    if (!portrait && (vstep >= 0 || hstep <= 0)) {
+         return "an op 2 step direction this model does not know";
+     }
+     if (!tw || !th || !sw || !sh || (tw & 1) || (tpitch & 1) || tw > tpitch ||
+@@ -2465,6 +2471,10 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+             for (k = 0; k < 2; k++) {
+                 int64_t fx = (int64_t)(x + k) * sw * 2048 / tw;
+                 int64_t fy = (int64_t)y * sh * 2048 / th;
++                if (portrait) {
++                    fx = (int64_t)y * vstep;
++                    fy = (int64_t)p[7] + (int64_t)(x + k) * hstep;
++                }
+                 int sx0 = (int)(fx >> 11), sy0 = (int)(fy >> 11);
+                 unsigned wx = (unsigned)((fx >> 3) & 0xff);
+                 unsigned wy = (unsigned)((fy >> 3) & 0xff);
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index c6815f4..7d0f7ce 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -789,6 +789,10 @@ typedef struct NikonZ63State {
+     Z63I2c i2c;                /* 0x0e005000, over EMIO-E0's last page */
+     Z63Imu imu;                /* the posture sensor on I2C bank 3 */
+     Z63Touch touch;            /* the touch panel on I2C bank 0 */
++    /* Bank 3, 0x48: minimal 2-register 12-bit ambient temperature stand-in
++     * so Z5II RTOS thermal reads do not alias the touch controller at 0x38. */
++    bool i2c_temp_selected, i2c_temp_addressed;
++    uint8_t i2c_temp_pointer, i2c_temp_offset, i2c_temp_config[2];
+     bool i2c_to_touch[Z63_I2C_BANKS]; /* the bank's addressed device */
+     uint32_t emio_e0_words[Z63_EMIO_E0_SIZE / 4];
+     uint32_t emio_e1_words[Z63_EMIO_E1_SIZE / 4];
+@@ -1761,7 +1765,7 @@ static void z63_liveview_ready_apply(NikonZ63State *s)
+     value = 2000;
+     cpu_physical_memory_write(0x0A03D20560ULL, &value, 4);
+     value = 1;
+-    cpu_physical_memory_write(0x0A034363E2ULL, &value, 4);
++    cpu_physical_memory_write(0x0A034363E2ULL, &value, 1);
+     s->liveview_ready_applied = true;
+ }
+ 
+@@ -2243,8 +2247,9 @@ static uint64_t z63_gpio_read(void *opaque, hwaddr addr, unsigned size)
+      * 4 * p in the first bank. With the real MCU the same wires come from
+      * mcu-wires=, which overlays only the bits that are wired. */
+     if (s->mcu_peer && (addr == 0x00c || addr == 0x010)) {
+-        return z63_mcu_gpio(&s->mcu, addr / 4,
+-                            s->gpio_config[0][addr / 4]);
++        uint16_t pins = z63_mcu_gpio(&s->mcu, addr / 4,
++                                     s->gpio_config[0][addr / 4]);
++        return z63_gpio_board_inputs(s, addr, pins);
+     }
+     if (!s->wires_parsed) {
+         z63_wires_parse(s);
+@@ -2333,12 +2338,18 @@ static bool z63_bus_start(void *opaque, unsigned bank, uint16_t address,
+ {
+     NikonZ63State *s = opaque;
+ 
++    if (bank == 3) {
++        s->i2c_temp_selected = (address == 0x48);
++        if (s->i2c_temp_selected) {
++            s->i2c_to_touch[bank] = false;
++            s->i2c_temp_addressed = receive;
++            s->i2c_temp_offset = 0;
++            return true;
++        }
++    }
+     s->i2c_to_touch[bank] = (bank == Z63_TOUCH_BANK &&
+                              address == Z63_TOUCH_ADDRESS) ||
+-                            /* Z5II: its firmware probes bank 3 at 0x38 and
+-                             * 0x48 for the touch panel where the Z 6III had
+-                             * it on bank 0 at 0x55. */
+-                            (bank == 3 && (address == 0x38 || address == 0x48));
++                            (bank == 3 && address == 0x38);
+     if (s->i2c_to_touch[bank]) {
+         return z63_touch_start(&s->touch, receive);
+     }
+@@ -2349,6 +2360,18 @@ static bool z63_bus_write(void *opaque, unsigned bank, uint8_t byte)
+ {
+     NikonZ63State *s = opaque;
+ 
++    if (bank == 3 && s->i2c_temp_selected) {
++        if (!s->i2c_temp_addressed) {
++            s->i2c_temp_addressed = true;
++            s->i2c_temp_pointer = byte;
++            return byte <= 1;
++        }
++        if (s->i2c_temp_pointer != 1 || s->i2c_temp_offset >= 2) {
++            return false;
++        }
++        s->i2c_temp_config[s->i2c_temp_offset++] = byte;
++        return true;
++    }
+     return s->i2c_to_touch[bank] ? z63_touch_write(&s->touch, byte)
+                                  : z63_imu_write(&s->imu, bank, byte);
+ }
+@@ -2357,6 +2380,21 @@ static bool z63_bus_read(void *opaque, unsigned bank, uint8_t *byte)
+ {
+     NikonZ63State *s = opaque;
+ 
++    if (bank == 3 && s->i2c_temp_selected) {
++        unsigned pos = s->i2c_temp_offset;
++        if (pos >= 2 || s->i2c_temp_pointer > 1) {
++            return false;
++        }
++        if (s->i2c_temp_pointer == 0) {
++            /* Signed 12-bit ambient sample (~25 C at 0.0625 C/LSB = 400). */
++            const unsigned sample = 400;
++            *byte = pos ? (sample << 4) & 0xff : sample >> 4;
++        } else {
++            *byte = s->i2c_temp_config[pos];
++        }
++        s->i2c_temp_offset++;
++        return true;
++    }
+     return s->i2c_to_touch[bank] ? z63_touch_read(&s->touch, byte)
+                                  : z63_imu_read(&s->imu, bank, byte);
+ }
+@@ -2365,6 +2403,10 @@ static void z63_bus_stop(void *opaque, unsigned bank)
+ {
+     NikonZ63State *s = opaque;
+ 
++    if (bank == 3 && s->i2c_temp_selected) {
++        s->i2c_temp_selected = false;
++        return;
++    }
+     if (s->i2c_to_touch[bank]) {
+         s->touch.selected = false;
+     } else {
+-- 
+2.43.0
+

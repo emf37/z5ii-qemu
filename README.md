@@ -486,6 +486,7 @@ the unreliable idle-breakpoint race.
 | 0076 | Z5II: complete SD host ready status and empty-second-slot detect |
 | 0077 | Z5II: paint black-alpha playback paths into YUV targets |
 | 0078 | Z5II: arm the still capture frame on front mode 2 to 3 |
+| 0079 | Z5II: fix portrait op-2 scanout, I2C temp sensor, GPIO board inputs, and 1-byte APPLV flag |
 
 ## Acknowledgements
 
