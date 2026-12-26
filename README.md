@@ -514,7 +514,8 @@ the unreliable idle-breakpoint race.
   `0x17820000`, `EXS +0x000C` bit 0 active-low CD, NoC Group 12 DRAM tiling)
   backed by QEMU `TYPE_SD_CARD` (`SDBus`) with SDHCI 3.0 PIO/SDMA/32-bit
   ADMA2 transfers, Z5II `ACMD51` empty-FIFO tolerance (`0x4029bf0c..0x4029bf38`),
-  and SD-spec big-endian `ACMD22` (`0x4029becc`).
+  and SD-spec big-endian `ACMD22` (`0x4029becc`). Contributed by
+  [@skyworldp](https://github.com/skyworldp).
 - Patch `0081` fixes the Z5II portrait op-2 scanout mapping (960x1280 to
   1280x960 with unit-step 2048/-2048), splits I2C bank 3 address `0x48` into
   a minimal two-register 12-bit ambient-temperature stand-in instead of
