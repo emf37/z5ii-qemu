@@ -1,6 +1,6 @@
 # qemu-nikon-z5ii
 
-[English](README.md) | **简体中文**
+[English](README.md) | [简体中文](README_ZH.md)
 
 Patches for QEMU 10.2.4 that add `nikon-z63`, the EXPEED 7 machine from the
 Z 6III project, brought up for a Nikon Z5II's own firmware. **The machine under

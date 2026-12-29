@@ -1,6 +1,6 @@
 # qemu-nikon-z5ii
 
-**English** | [简体中文](README_ZH.md)
+[English](README.md) | [简体中文](README_ZH.md)
 
 面向 **Nikon Z5II** 的 QEMU 10.2.4 补丁集。机器名 `nikon-z63` 及其共享设备模型继承自 Z 6III 项目，
 但本仓库记录的所有行为、模型和验证都**只针对 Z5II 机器和 Z5II 自己的固件**。
