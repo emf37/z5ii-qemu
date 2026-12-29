@@ -37,6 +37,7 @@ Environment (same names as z5ii_qemu_ui.py where they overlap):
   Z5II_LIVEVIEW_PORT   GDB stub TCP port (default: 12559)
   Z5II_LIVEVIEW_SLEEP  seconds to wait for normal-boot frames (8)
   Z5II_LIVEVIEW_DRIVE  set to 1 to inject the optional event sequence
+  Z5II_LIVEVIEW_PROPS  extra z9-capture-props items, ';'-separated, appended to Z9_PROPS
 """
 import json
 import os
@@ -60,6 +61,7 @@ RAW = os.environ.get("Z5II_LIVEVIEW_RAW", "bars.raw")
 PORT = int(os.environ.get("Z5II_LIVEVIEW_PORT", "12559"))
 SLEEP = float(os.environ.get("Z5II_LIVEVIEW_SLEEP", "8"))
 DRIVE = os.environ.get("Z5II_LIVEVIEW_DRIVE", "") not in ("", "0")
+EXTRA_PROPS = os.environ.get("Z5II_LIVEVIEW_PROPS", "").strip(";")
 
 IDLE = 0x40189A9C
 SUB_4E11E74 = 0x40F5BDFC
@@ -189,7 +191,7 @@ def main():
         f",nand={fw_path(NAND)}"
         f",mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7"
         f",z9-capture=on,z9-capture-raw={raw}"
-        f",z9-capture-props={Z9_PROPS}"
+        f",z9-capture-props={Z9_PROPS}{';' + EXTRA_PROPS if EXTRA_PROPS else ''}"
         f",mcu-capture-sync=on,liveview-ready=off,snor-user-save=off"
         f",power-off=continue"
     )

@@ -1,0 +1,47 @@
+From 98af9bb83a052b6d4adf18c6fc4466684b9cf562 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150651+emf37@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:12:58 +0800
+Subject: [PATCH 85/85] Z5II tools: append extra z9-capture-props with
+ Z5II_LIVEVIEW_PROPS
+
+z5ii_liveview.py builds the machine from the fixed Z9_PROPS list, so the
+opt-in models that stay off by default (primary-d980-native-burst-model,
+event1508-front-slot-model) could only be enabled by editing the script.
+Z5II_LIVEVIEW_PROPS holds additional name=value items, separated by ";",
+that are appended to z9-capture-props unchanged.
+---
+ z5ii-tools/z5ii_liveview.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/z5ii-tools/z5ii_liveview.py b/z5ii-tools/z5ii_liveview.py
+index c8f6cad..a792a0b 100755
+--- a/z5ii-tools/z5ii_liveview.py
++++ b/z5ii-tools/z5ii_liveview.py
+@@ -37,6 +37,7 @@
+   Z5II_LIVEVIEW_PORT   GDB stub TCP port (default: 12559)
+   Z5II_LIVEVIEW_SLEEP  seconds to wait for normal-boot frames (8)
+   Z5II_LIVEVIEW_DRIVE  set to 1 to inject the optional event sequence
++  Z5II_LIVEVIEW_PROPS  extra z9-capture-props items, ';'-separated, appended to Z9_PROPS
+ """
+ import json
+ import os
+@@ -60,6 +61,7 @@
+ PORT = int(os.environ.get("Z5II_LIVEVIEW_PORT", "12559"))
+ SLEEP = float(os.environ.get("Z5II_LIVEVIEW_SLEEP", "8"))
+ DRIVE = os.environ.get("Z5II_LIVEVIEW_DRIVE", "") not in ("", "0")
++EXTRA_PROPS = os.environ.get("Z5II_LIVEVIEW_PROPS", "").strip(";")
+ 
+ IDLE = 0x40189A9C
+ SUB_4E11E74 = 0x40F5BDFC
+@@ -189,7 +191,7 @@ def main():
+         f",nand={fw_path(NAND)}"
+         f",mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+F4=a3:12+D7=a3:7"
+         f",z9-capture=on,z9-capture-raw={raw}"
+-        f",z9-capture-props={Z9_PROPS}"
++        f",z9-capture-props={Z9_PROPS}{';' + EXTRA_PROPS if EXTRA_PROPS else ''}"
+         f",mcu-capture-sync=on,liveview-ready=off,snor-user-save=off"
+         f",power-off=continue"
+     )
+-- 
+2.53.0
+

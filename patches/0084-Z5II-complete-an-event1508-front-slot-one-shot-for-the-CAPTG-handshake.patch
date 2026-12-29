@@ -1,0 +1,216 @@
+From 22314af63243b6cc59a2b2d617774464dd063005 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150651+emf37@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:12:34 +0800
+Subject: [PATCH 84/85] Z5II: complete an event1508 front-slot one-shot for the
+ CAPTG handshake
+
+Add the opt-in event1508-front-slot-model. The Z5II 120 firmware event1508
+worker enables a slot bit in 0x15080044, writes mode 3 to the slot front
+channel (0x1508008c + 4*(slot+2)) and waits for the slot pending bit in
+0x15080048; its runner then W1Cs the bit and calls the slot callback. The
+model only produced pending bits 0/1 from the timing ticks, so slot 9
+(channel 11), whose callback raises the C5E CAPTG handshake flag through
+event 0x4190301, never completed and the CH+ handshake stalled in CAPTG 19.
+
+With the model on, a mode-3 write on an allowed channel completes one
+timing period later. event1508-front-slot-channels defaults to 11: slots
+4/5/13/14 are also armed during boot and completing them there derails the
+boot. Verified on the CH+ path: C5E is raised with no injection and
+C58/C59/C5E are consumed; the handshake still needs C5A, whose stage
+timer reads sensor timing data from resource 0x44 that the synthetic
+SNOR_USER image does not carry.
+---
+ hw/arm/nikon-z63-z9lab.c | 124 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 122 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index 3aa3179..b8c6d73 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -1002,6 +1002,11 @@ struct NikonZ9State {
+     uint32_t event_output_group_running;
+     uint64_t event_timing_period_ns, event_timing_ticks;
+     uint64_t event_channel_inputs, event_channel_acks;
++    bool event1508_front_slot_model;
++    uint32_t event1508_front_slot_channels;
++    QEMUTimer *event1508_front_slot_timer;
++    uint32_t event1508_front_slot_scheduled;
++    uint64_t event1508_front_slot_requests, event1508_front_slot_completions;
+     bool event_timing_active;
+     bool event1508_stop_model;
+     uint64_t event_stop_notifications;
+@@ -6940,6 +6945,105 @@ static void event_channel_update_irq(NikonZ9State *s)
+     primary_capture_deferred_try(s);
+ }
+ 
++/* Z5II 120 firmware: the event1508 worker (object 0xA0280D8C8, its state
++ * is the 15080000 register file) enables a slot bit in +44, writes mode 3
++ * to the slot's front channel (+8c + 4*(slot+2)) and waits for the slot's
++ * pending bit in +48; the runner W1Cs that bit and calls the slot
++ * callback. Nothing produces those bits beyond the timing-model bits 0/1
++ * (channels 2/3), so e.g. slot 9 (channel 11), whose callback raises the
++ * C5E handshake flag through event 0x4190301, never completes. This opt-in
++ * completes a mode-3 one-shot one timing period after the write, for the
++ * channels in event1508-front-slot-channels only (default 11: slots
++ * 4/5/13/14 are armed during boot and completing them there derails the
++ * boot). A functional timing assumption, not measured sensor signalling. */
++static void event1508_front_slot_tick(void *opaque)
++{
++    NikonZ9State *s = opaque;
++    uint32_t bits = s->event1508_front_slot_scheduled;
++    s->event1508_front_slot_scheduled = 0;
++    if (!bits || !s->event1508_front_slot_model) { return; }
++    s->event_pending_1508 |= bits;
++    s->event1508_front_slot_completions += ctpop32(bits);
++    fprintf(stderr, "Z9_1508_FRONT_SLOT complete ns=%" PRId64 " slots=%x pending=%x mask=%x\n",
++            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), bits, s->event_pending_1508, s->event_mask_1508);
++    event_channel_update_irq(s);
++}
++
++static void event1508_front_slot_mode(NikonZ9State *s, unsigned channel,
++                                      uint32_t value)
++{
++    uint32_t channels = s->event1508_front_slot_channels ? s->event1508_front_slot_channels : (1u << 11);
++    if (!s->event1508_front_slot_model || channel < 4 || channel > 16 ||
++        !((channels >> channel) & 1)) { return; }
++    uint32_t bit = 1u << (channel - 2);
++    if (value == 3) {
++        if (!(s->event_mask_1508 & bit)) {
++            fprintf(stderr, "Z9_1508_FRONT_SLOT skip ch=%u slot=%u: bit not enabled in +44 (mask=%x)\n",
++                    channel, channel - 2, s->event_mask_1508);
++            return;
++        }
++        if (!s->event1508_front_slot_timer) {
++            s->event1508_front_slot_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, event1508_front_slot_tick, s);
++        }
++        if (!(s->event1508_front_slot_scheduled & bit)) {
++            s->event1508_front_slot_requests++;
++        }
++        s->event1508_front_slot_scheduled |= bit;
++        timer_mod(s->event1508_front_slot_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (s->event_timing_period_ns ? s->event_timing_period_ns : 33333333));
++        fprintf(stderr, "Z9_1508_FRONT_SLOT arm ns=%" PRId64 " ch=%u slot=%u\n",
++                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), channel, channel - 2);
++    } else if (value == 0 && (s->event1508_front_slot_scheduled & bit)) {
++        s->event1508_front_slot_scheduled &= ~bit;
++        if (!s->event1508_front_slot_scheduled) { timer_del(s->event1508_front_slot_timer); }
++    }
++}
++
++static bool get_event1508_front_slot_model(Object *obj, Error **errp)
++{
++    return NIKON_Z9_LAB(obj)->event1508_front_slot_model;
++}
++
++static void set_event1508_front_slot_model(Object *obj, bool value, Error **errp)
++{
++    NikonZ9State *s = NIKON_Z9_LAB(obj);
++    s->event1508_front_slot_model = value;
++}
++
++static void set_event1508_front_slot_channels(Object *obj, const char *value, Error **errp)
++{
++    NikonZ9State *s = NIKON_Z9_LAB(obj);
++    uint32_t mask = 0;
++    const char *p = value;
++    while (p && *p) {
++        char *end;
++        unsigned ch = strtoul(p, &end, 10);
++        if (end == p || ch < 4 || ch > 16) {
++            error_setg(errp, "event1508-front-slot-channels wants decimal channels 4..16, ',' or ':' separated");
++            return;
++        }
++        mask |= 1u << ch;
++        p = *end ? end + 1 : end;
++    }
++    if (!mask) {
++        error_setg(errp, "event1508-front-slot-channels wants at least one channel");
++        return;
++    }
++    s->event1508_front_slot_channels = mask;
++}
++
++static char *get_event1508_front_slot_channels(Object *obj, Error **errp)
++{
++    NikonZ9State *s = NIKON_Z9_LAB(obj);
++    GString *out = g_string_new(NULL);
++    for (unsigned ch = 4; ch <= 16; ch++) {
++        if ((s->event1508_front_slot_channels >> ch) & 1) {
++            g_string_append_printf(out, "%s%u", out->len ? "," : "", ch);
++        }
++    }
++    return g_string_free(out, false);
++}
++
+ static bool get_event1508_channel_model(Object *obj, Error **errp)
+ {
+     return NIKON_Z9_LAB(obj)->event1508_channel_model;
+@@ -7324,12 +7428,18 @@ static char *get_event_channel_state(Object *obj, Error **errp)
+     NikonZ9State *s = NIKON_Z9_LAB(obj);
+     return g_strdup_printf("{\"enabled\":%s,\"pending\":%u,\"mask\":%u,"
+         "\"irq\":%s,\"inputs\":%" PRIu64 ",\"acks\":%" PRIu64 ",\"timing_enabled\":%s,"
+-        "\"timing_active\":%s,\"period_ns\":%" PRIu64 ",\"ticks\":%" PRIu64 ",\"pixel_bytes\":0}",
++        "\"timing_active\":%s,\"period_ns\":%" PRIu64 ",\"ticks\":%" PRIu64 ",\"pixel_bytes\":0,"
++        "\"front_slot_model\":%s,\"front_slot_channels\":%" PRIu32 ",\"front_slot_requests\":%" PRIu64 ","
++        "\"front_slot_completions\":%" PRIu64 ",\"front_slot_scheduled\":%u}",
+         s->event1508_channel_model ? "true" : "false", s->event_pending_1508, s->event_mask_1508,
+         s->event1508_channel_model && (s->event_pending_1508 & s->event_mask_1508) ? "true" : "false",
+         s->event_channel_inputs, s->event_channel_acks,
+         s->event1508_timing_model ? "true" : "false", s->event_timing_active ? "true" : "false",
+-        s->event_timing_period_ns, s->event_timing_ticks);
++        s->event_timing_period_ns, s->event_timing_ticks,
++        s->event1508_front_slot_model ? "true" : "false",
++        s->event1508_front_slot_channels,
++        s->event1508_front_slot_requests, s->event1508_front_slot_completions,
++        s->event1508_front_slot_scheduled);
+ }
+ 
+ static bool get_event1508_aux_model(Object *obj, Error **errp)
+@@ -20433,6 +20543,7 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+         s->event_mode_1508[channel] = value;
+         event_secondary_timing_update(s);
+         primary_d980_single_mode(s, channel, previous, value);
++        event1508_front_slot_mode(s, channel, value);
+         if (s->event1508_front_model && value == 3) {
+             s->event_mode3_writes_1508[(addr - 0x1508008c) / 4]++;
+         }
+@@ -21267,6 +21378,11 @@ static G_GNUC_UNUSED void nikon_z9_init(MachineState *machine)
+         error_report("event1508-channel-model requires bootstrap-fixtures=on");
+         exit(1);
+     }
++    if (s->event1508_front_slot_model && !s->event1508_channel_model) {
++        error_report("event1508-front-slot-model requires event1508-channel-model");
++        exit(1);
++    }
++    if (!s->event1508_front_slot_channels) { s->event1508_front_slot_channels = 1u << 11; }
+     if (s->event1508_global1_model && !s->bootstrap_fixtures) {
+         error_report("event1508-global1-model requires bootstrap-fixtures=on");
+         exit(1);
+@@ -22358,6 +22474,8 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
+     object_class_property_add_str(oc, "event1508-aux-status-input", NULL, set_event_aux_status_input);
+     object_class_property_add_str(oc, "event1508-aux-status-state", get_event_aux_status_state, NULL);
+     object_class_property_add_bool(oc, "event1508-channel-model", get_event1508_channel_model, set_event1508_channel_model);
++    object_class_property_add_bool(oc, "event1508-front-slot-model", get_event1508_front_slot_model, set_event1508_front_slot_model);
++    object_class_property_add_str(oc, "event1508-front-slot-channels", get_event1508_front_slot_channels, set_event1508_front_slot_channels);
+     object_class_property_add_str(oc, "event1508-channel-input", NULL, set_event_channel_input);
+     object_class_property_add_str(oc, "event1508-channel-state", get_event_channel_state, NULL);
+     object_class_property_add_bool(oc, "event1508-global1-model", get_event1508_global1_model, set_event1508_global1_model);
+@@ -22673,6 +22791,7 @@ static void nikon_z9_finalize(Object *obj)
+     g_free(s->video_raw_packet_extra);
+     if (s->primary_d980_single_timer) { timer_free(s->primary_d980_single_timer); }
+     if (s->primary_d980_burst_timer) { timer_free(s->primary_d980_burst_timer); }
++    if (s->event1508_front_slot_timer) { timer_free(s->event1508_front_slot_timer); }
+     if (s->raw_pipeline_timer) {
+         timer_free(s->raw_pipeline_timer);
+     }
+@@ -23286,6 +23405,7 @@ Object *z63_z9lab_new(Object *owner, DeviceState *gic, uint64_t ram_size,
+     bool jpeg_decode = false;
+ 
+     s->compat = true;
++    if (!s->event1508_front_slot_channels) { s->event1508_front_slot_channels = 1u << 11; }
+     s->ram_size = ram_size;
+     s->z63_dram = dram;
+     for (char **item = items; *item; item++) {
+-- 
+2.53.0
+

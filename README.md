@@ -11,14 +11,14 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     83 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     85 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0083 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0085 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
@@ -128,14 +128,17 @@ scripts also run from this repository's copy when `Z5II_FW` and
 Open items, in priority order:
 
 1. **Firmware-native CH+ continuous capture** — the firmware's own CAPSEQ and
-   CAPTG state machines now run the second and third shots and the D980 writer
+   CAPTG state machines run the second and third shots and the D980 writer
    follows once `primary-d980-native-burst-model=on` (patch `0083`): the
    firmware writes the second front mode 2→3 46 ms after the first frame with
    no injection, and a third once the CAPTG state 19 handshake is satisfied.
-   Still open: that handshake's C5E flag only clears if event `0x4190301` is
-   injected through GDB, because its natural source (the event1508 channel 11
-   completion callback registered by `sub_4DEF1AC`) is not modelled, and the
-   firmware waits 10–20 s after the third frame before it returns to standby.
+   Patch `0084` makes the handshake's C5E flag natural (the event1508 slot 9
+   one-shot now completes), so only two GDB injections remain on the path:
+   the `0x2010005` release event and event `0x4190284` for C5A. C5A's natural
+   source is a stage timer whose length is `10 × resource(0x44)[+0x28]`; the
+   synthetic SNOR_USER image does not carry resource 0x44 (it resolves to
+   program bytes), so that timer is armed for about 52 minutes. The firmware
+   also waits 10–20 s after the third frame before it returns to standby.
    `primary-d980-burst-model` remains a QEMU-paced diagnostic.
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
@@ -234,6 +237,28 @@ Detailed findings and limits:
   the previous slot's acknowledgement is a model assumption, because the
   image never W1Cs group1 bit 26. The probes that produced these numbers are
   in `z5ii-tools/chplus_probes/` as run on the build host.
+- **CAPTG handshake stage chain (patch `0084`).** The firmware's event1508
+  worker is a single object (`0xA0280D8C8`, also reached through the pointer
+  slot `0xA030548F8`) whose state is the `0x15080000` register file. For the
+  CAPTG 19 handshake it enables slot 9 (bit `0x200`) in `0x15080044`, writes
+  mode 3 to channel 11 (`0x150800b8`) and waits for pending bit 9 in
+  `0x15080048`; the runner (`sub_4AE1900`, dispatch code 254) W1Cs each
+  pending bit and calls the slot callback, here `sub_4DF203C`, which sends
+  event `0x4190301` and raises C5E. The model only raised pending bits 0/1
+  from the timing ticks. The other handshake flags come from a stage-timer
+  chain: SIG bit `0x40` → C59, `0x200` → C5A, `0x400` → C5B, `0x2000` → C5C,
+  each posted by a notifier (`sub_4DED4B4`, `sub_4DED50C`, `sub_4DED58C`,
+  `sub_4DED674`, gated on `[0xA03D14F30] == 7`) that the scheduler
+  `sub_4DE9008` arms on the `0x0E001000` multi-IO timer block through
+  `sub_4DEA740`/`sub_4DEDCD8`. The C5A timer's length is
+  `10 × resource(0x44)[+0x28]` (`sub_4DE8A9C` → `sub_4DF4460(0x3D)`), and
+  resource 0x44 (`sub_4DF4394`) resolves to SNOR offset `0x980400`, which in
+  the synthetic image is program bytes, so the timer was armed for
+  `0xba2297cb` units; patching those bytes crashes the RTOS at boot. C59's
+  timer (500 units) and the ticks work. With `0084` on and only `0x2010005`
+  and `0x4190284` injected, the run reaches 3 D980 frames (CAPTG `19→22`,
+  CAPSEQ `5→6→7→8→10→11→12`); with no injection at all C5E is raised and
+  consumed and the chain stops at C5A.
 - **RawAdBits and release-settings diagnostics.** `RawAdBits` is DSID 0x0508
   at `0xA03E9D010` (1 = 14-bit, 0 = 12-bit); the release interval table is
   at `0xA02B7CC90` (CH+ 12-bit column offset +8, 14-bit +12). In the current
@@ -589,6 +614,16 @@ the unreliable idle-breakpoint race.
   `primary_d980_pending` and arms a new frame, counted as `native_rearms` in
   `primary-d980-state`. It is off by default, so the single-frame behaviour of
   patches `0078`/`0079` is unchanged.
+- Patch `0084` adds the opt-in `event1508-front-slot-model`: a mode-3 write to
+  an event1508 front channel completes one timing period later by raising the
+  slot's pending bit in `0x15080048` (`Z9_1508_FRONT_SLOT arm/complete`,
+  counted in `event1508-channel-state`). `event1508-front-slot-channels`
+  defaults to `11` (slot 9, the CAPTG C5E handshake); the other slots that the
+  firmware arms during boot stay excluded because completing them there
+  derails the boot. Requires `event1508-channel-model`.
+- Patch `0085` lets `z5ii_liveview.py` append extra `z9-capture-props` items
+  from `Z5II_LIVEVIEW_PROPS` (`;`-separated), so the opt-in models of `0083`
+  and `0084` can be enabled without editing the script.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -618,6 +653,8 @@ the unreliable idle-breakpoint race.
 | 0081 | Z5II: fix portrait op-2 scanout, I2C temp sensor, GPIO board inputs, and 1-byte APPLV flag |
 | 0082 | Z5II: improve synthetic MCU key transport pacing, key codes, and RX edge retry |
 | 0083 | Z5II: re-arm the D980 writer on each firmware front mode 2 to 3 (opt-in) |
+| 0084 | Z5II: complete an event1508 front-slot one-shot for the CAPTG handshake |
+| 0085 | Z5II tools: append extra z9-capture-props with Z5II_LIVEVIEW_PROPS |
 
 ## Acknowledgements
 
