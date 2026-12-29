@@ -11,18 +11,19 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     82 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     83 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0082 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0083 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
-board/UI and synthetic-MCU transport fix patches. The commands below run from the
+board/UI and synthetic-MCU transport fix, firmware-native CH+ re-arm patches.
+The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
 `Z5II_UI_QEMU` point at your firmware folder and QEMU binary.
@@ -126,10 +127,16 @@ scripts also run from this repository's copy when `Z5II_FW` and
 
 Open items, in priority order:
 
-1. **Firmware-native CH+ continuous capture** — the `engine150c` mask `0x7f1f`
-   completion/release chain, the firmware release-timer consumer, and the
-   natural next D980 request are not closed yet. The current multi-frame path
-   is only the opt-in `primary-d980-burst-model` diagnostic.
+1. **Firmware-native CH+ continuous capture** — the firmware's own CAPSEQ and
+   CAPTG state machines now run the second and third shots and the D980 writer
+   follows once `primary-d980-native-burst-model=on` (patch `0083`): the
+   firmware writes the second front mode 2→3 46 ms after the first frame with
+   no injection, and a third once the CAPTG state 19 handshake is satisfied.
+   Still open: that handshake's C5E flag only clears if event `0x4190301` is
+   injected through GDB, because its natural source (the event1508 channel 11
+   completion callback registered by `sub_4DEF1AC`) is not modelled, and the
+   firmware waits 10–20 s after the third frame before it returns to standby.
+   `primary-d980-burst-model` remains a QEMU-paced diagnostic.
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
    write-back currently require injecting the still job events `0x4110004`,
@@ -212,6 +219,21 @@ Detailed findings and limits:
   0/67 remain blocked, and the timer Ring `0xA04786C60` / `LENSCMDS` event
   consumer was not observed to post the next board event. This remains a
   QEMU-side diagnostic pacing model, not a firmware-native release chain.
+- **Firmware-native CH+ second frame (patch `0083`).** Traced with hardware
+  watchpoints on the CAPSEQ state (`0xA03D158EC`; sub-states 10–19 land at
+  `0xA03D158F0`) and the CAPTG state (`0xA03D148B4`): the first shot runs
+  CAPSEQ `17→18→19→1→2→3→4→5` and CAPTG `13→14→15→17→18→19`, with
+  `engSTOP → START 0x4006` in CAPSEQ 2 and the D980 front mode 2→3 in CAPSEQ
+  3, written twice 46 ms apart around the first DMA. The firmware then waits
+  in CAPTG 19 for the flag C5E (`0xA03D14C5E`, set by event `0x4190301`). With
+  C5E injected it runs CAPTG `19→20→21→22`, CAPSEQ `5→6→7→8→10` and writes a
+  third 2→3 without restarting unit `0x4000`, which the single-frame model
+  dropped (one arm per input epoch). Patch `0083` makes every channel 0 2→3
+  with unit `0x4000` active re-arm the writer: 3 D980 frames on this CH+
+  path (2 before any injection), 1 with the model off. Taking a trigger as
+  the previous slot's acknowledgement is a model assumption, because the
+  image never W1Cs group1 bit 26. The probes that produced these numbers are
+  in `z5ii-tools/chplus_probes/` as run on the build host.
 - **RawAdBits and release-settings diagnostics.** `RawAdBits` is DSID 0x0508
   at `0xA03E9D010` (1 = 14-bit, 0 = 12-bit); the release interval table is
   at `0xA02B7CC90` (CH+ 12-bit column offset +8, 14-bit +12). In the current
@@ -561,6 +583,12 @@ the unreliable idle-breakpoint race.
   `center`/`i` key codes are added, and key reports use route 2 with
   `key[15] = 6` to match `z5ii_qemu_ui.py`. Contributed by
   [@ye602a](https://github.com/ye602a).
+- Patch `0083` adds the opt-in `primary-d980-native-burst-model`: with
+  `primary-d980-single-frame-model` on, each event1508 channel 0 front mode
+  2→3 while engine150c unit `0x4000` is active and no request is armed clears
+  `primary_d980_pending` and arms a new frame, counted as `native_rearms` in
+  `primary-d980-state`. It is off by default, so the single-frame behaviour of
+  patches `0078`/`0079` is unchanged.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -589,6 +617,7 @@ the unreliable idle-breakpoint race.
 | 0080 | Z5II: Slot 1 SDHCI 3.0 / ADMA2 / SDBus card backend (`-machine sd-card=`) |
 | 0081 | Z5II: fix portrait op-2 scanout, I2C temp sensor, GPIO board inputs, and 1-byte APPLV flag |
 | 0082 | Z5II: improve synthetic MCU key transport pacing, key codes, and RX edge retry |
+| 0083 | Z5II: re-arm the D980 writer on each firmware front mode 2 to 3 (opt-in) |
 
 ## Acknowledgements
 

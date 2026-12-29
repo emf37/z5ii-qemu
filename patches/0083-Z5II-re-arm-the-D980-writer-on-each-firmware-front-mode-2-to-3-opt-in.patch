@@ -1,0 +1,141 @@
+From 7ceb81784a08ab3f519c20a80fc1617da33e90f3 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150651+emf37@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:00:14 +0800
+Subject: [PATCH] Z5II: re-arm the D980 writer on each firmware front mode 2 to
+ 3 (opt-in)
+
+Add the opt-in primary-d980-native-burst-model for the firmware-native
+CH+ release path. The Z5II 120 firmware CAPSEQ keeps engine150c unit
+0x4000 started for the whole burst and writes event1508 front mode 2->3
+once per frame; it never W1Cs group1 bit 26 after a frame. The single
+frame model only armed once per input epoch (START 0x4000), so every
+trigger after the first frame was dropped.
+
+With the model on, each channel 0 2->3 while unit 0x4000 is active and
+no request is armed clears primary_d980_pending and arms a new frame.
+Verified on the CH+ path: the firmware writes the second 2->3 46 ms
+after the first DMA, so two frames arrive with no injection; once the
+CAPTG state 19 handshake is unblocked (C5E, event 0x4190301 injected
+through GDB) it writes a third, three frames in total. With the model
+off the same run produces one frame as before.
+
+The handshake still needs that injection because its natural source, the
+event1508 channel 11 completion callback registered by sub_4DEF1AC, is
+not modelled. Taking a trigger as the previous slot acknowledgement is a
+model assumption from the observed release sequence, not hardware.
+---
+ hw/arm/nikon-z63-z9lab.c | 26 +++++++++++++++++++++++++-
+ hw/arm/nikon-z9-d980.h   | 19 ++++++++++++++++++-
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index 1282220..3aa3179 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -728,6 +728,8 @@ struct NikonZ9State {
+     uint64_t primary_metadata14c_reads;
+     bool primary_d980_single_model, primary_d980_single_armed, primary_d980_live_single_model;
+     bool primary_d980_burst_model;
++    bool primary_d980_native_burst_model;
++    uint64_t primary_d980_native_rearms;
+     QEMUTimer *primary_d980_single_timer;
+     QEMUTimer *primary_d980_burst_timer;
+     int64_t primary_d980_burst_last_request_ns;
+@@ -10847,6 +10849,21 @@ static void set_primary_d980_burst_model(Object *obj, bool value, Error **errp)
+     s->primary_d980_burst_model = value;
+ }
+ 
++static bool get_primary_d980_native_burst_model(Object *obj, Error **errp)
++{
++    return NIKON_Z9_LAB(obj)->primary_d980_native_burst_model;
++}
++
++static void set_primary_d980_native_burst_model(Object *obj, bool value, Error **errp)
++{
++    NikonZ9State *s = NIKON_Z9_LAB(obj);
++    if (s->image_ram.ram || s->image_ram.rom_device) {
++        error_setg(errp, "primary-d980-native-burst-model is immutable after realization");
++        return;
++    }
++    s->primary_d980_native_burst_model = value;
++}
++
+ static char *get_primary_d980_single_state(Object *obj, Error **errp)
+ {
+     NikonZ9State *s = NIKON_Z9_LAB(obj);
+@@ -10995,13 +11012,15 @@ static char *get_primary_d980_state(Object *obj, Error **errp)
+         ",\"submits\":%" PRIu64 ",\"stream_enabled\":%s,\"pixel_dma_bytes\":%" PRIu64
+         ",\"frames\":%" PRIu64 ",\"pending\":%u,\"acks\":%" PRIu64 ",\"cancelled\":%" PRIu64
+         ",\"rejects\":%" PRIu64 ",\"last_encoded\":%" PRIu64 ",\"last_physical\":%" PRIu64
++        ",\"native_rearms\":%" PRIu64
+         ",\"scope\":\"functional external Bayer writer; packed12 and slot cycling are hypotheses; native capture/save unproven\",",
+         s->primary_d980_model ? "true" : "false", s->primary_d980_valid,
+         s->primary_d980_writes, s->primary_d980_submits,
+         s->primary_d980_stream_model ? "true" : "false", s->primary_d980_bytes,
+         s->primary_d980_frames, s->primary_d980_pending, s->primary_d980_acks,
+         s->primary_d980_cancelled, s->primary_d980_rejects,
+-        s->primary_d980_last_encoded, s->primary_d980_last_physical);
++        s->primary_d980_last_encoded, s->primary_d980_last_physical,
++        s->primary_d980_native_rearms);
+     g_string_append_printf(out, "\"packed14_enabled\":%s,\"cache_format\":%u,\"packing_physical_verified\":false,",
+         s->primary_d980_packed14_model ? "true" : "false", s->primary_d980_cache_format);
+     g_string_append(out, "\"shadow\":{");
+@@ -21721,6 +21740,10 @@ static G_GNUC_UNUSED void nikon_z9_init(MachineState *machine)
+         error_report("primary-d980-burst-model requires single frame model");
+         exit(1);
+     }
++    if (s->primary_d980_native_burst_model && !s->primary_d980_single_model) {
++        error_report("primary-d980-native-burst-model requires single frame model");
++        exit(1);
++    }
+     if (s->primary_d980_source_bit0_model && !s->primary_d980_single_model) {
+         error_report("primary-d980-source-bit0-model requires single frame model");
+         exit(1);
+@@ -22396,6 +22419,7 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
+     object_class_property_add_bool(oc, "yuvcmp-channels-model", get_yuvcmp_channels_model, set_yuvcmp_channels_model);
+     object_class_property_add_bool(oc, "primary-d980-single-frame-model", get_primary_d980_single_model, set_primary_d980_single_model);
+     object_class_property_add_bool(oc, "primary-d980-burst-model", get_primary_d980_burst_model, set_primary_d980_burst_model);
++    object_class_property_add_bool(oc, "primary-d980-native-burst-model", get_primary_d980_native_burst_model, set_primary_d980_native_burst_model);
+     object_class_property_add_str(oc, "primary-d980-single-frame-state", get_primary_d980_single_state, NULL);
+     object_class_property_add_bool(oc, "primary-d980-source-notify-model", get_primary_d980_source_notify_model, set_primary_d980_source_notify_model);
+     object_class_property_add_str(oc, "primary-d980-source-notify-state", get_primary_d980_source_notify_state, NULL);
+diff --git a/hw/arm/nikon-z9-d980.h b/hw/arm/nikon-z9-d980.h
+index 7472683..405b78d 100644
+--- a/hw/arm/nikon-z9-d980.h
++++ b/hw/arm/nikon-z9-d980.h
+@@ -235,7 +235,8 @@ static void primary_d980_single_tick(void *opaque)
+          * keeps only its ordinary bit 0; it never writes source bitmap 0x200. */
+         (s->z63_still && s->primary_d980_source_bit0_model &&
+          (s->event_control_1508[3] & 1)) ||
+-        (s->primary_d980_burst_model && (s->engine150c_active & 0x4000));
++        (s->primary_d980_burst_model && (s->engine150c_active & 0x4000)) ||
++        (s->primary_d980_native_burst_model && (s->engine150c_active & 0x4000));
+     if (source_ready &&
+         primary_d980_receive(s, true)) {
+         s->primary_d980_single_armed = false;
+@@ -367,6 +368,22 @@ static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
+         }
+         return;
+     }
++    if (s->primary_d980_native_burst_model) {
++        /* Firmware-native CH+ (Z5II 120): CAPSEQ keeps unit 4000 started
++         * and writes front mode 2->3 once per frame; the image never W1Cs
++         * group1 bit 26 after a frame. Each trigger is taken as the next
++         * frame and as the acknowledgement of the previous slot. Model
++         * assumption from the observed release sequence, not hardware. */
++        if (s->primary_d980_single_armed) { return; }
++        if (s->primary_d980_pending) {
++            s->primary_d980_pending = 0;
++            engine150c_stop_irq_update(s);
++        }
++        s->primary_d980_native_rearms++;
++        primary_d980_input_trace(s, "native", previous, value);
++        primary_d980_single_arm(s);
++        return;
++    }
+     if (!s->primary_d980_input_epoch ||
+         s->primary_d980_single_epoch == s->primary_d980_input_epoch ||
+         s->primary_d980_single_armed) {
+-- 
+2.53.0
+
