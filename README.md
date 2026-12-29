@@ -1,7 +1,12 @@
 # qemu-nikon-z5ii
 
+[English](README.md) | **简体中文**
+
 Patches for QEMU 10.2.4 that add `nikon-z63`, the EXPEED 7 machine from the
-Z 6III project, brought up for a Nikon Z5II's own firmware. The Z5II's RTOS
+Z 6III project, brought up for a Nikon Z5II's own firmware. **The machine under
+test is the Nikon Z5II**: the `nikon-z63` name and the shared device models are
+inherited from the Z 6III project, but every behaviour, model and verification
+described here targets the Z5II machine and its own firmware. The Z5II's RTOS
 runs on three Cortex-A53 cores, Linux on the fourth, and the real ex2270 body
 MCU firmware runs beside them on a modelled Cortex-M4. The camera boots to its
 GUI, displays the shooting menus at 1280x960, accepts button presses through
@@ -318,7 +323,7 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 80-patch series builds
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 85-patch series builds
 with the commands above.
 
 `--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
