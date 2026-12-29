@@ -16,18 +16,19 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     85 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     86 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0085 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0086 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
-board/UI and synthetic-MCU transport fix, firmware-native CH+ re-arm patches.
+board/UI and synthetic-MCU transport fix, firmware-native CH+ re-arm and CAPTG
+C5A stage-time patches.
 The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
@@ -132,18 +133,20 @@ scripts also run from this repository's copy when `Z5II_FW` and
 
 Open items, in priority order:
 
-1. **Firmware-native CH+ continuous capture** — the firmware's own CAPSEQ and
-   CAPTG state machines run the second and third shots and the D980 writer
-   follows once `primary-d980-native-burst-model=on` (patch `0083`): the
-   firmware writes the second front mode 2→3 46 ms after the first frame with
-   no injection, and a third once the CAPTG state 19 handshake is satisfied.
-   Patch `0084` makes the handshake's C5E flag natural (the event1508 slot 9
-   one-shot now completes), so only two GDB injections remain on the path:
-   the `0x2010005` release event and event `0x4190284` for C5A. C5A's natural
-   source is a stage timer whose length is `10 × resource(0x44)[+0x28]`; the
-   synthetic SNOR_USER image does not carry resource 0x44 (it resolves to
-   program bytes), so that timer is armed for about 52 minutes. The firmware
-   also waits 10–20 s after the third frame before it returns to standby.
+1. **Firmware-native CH+ continuous capture** — with
+   `primary-d980-native-burst-model=on` (patch `0083`),
+   `event1508-front-slot-model=on` (patch `0084`) and the SNOR_USER image
+   from patch `0086`'s tool, the firmware's own CAPSEQ and CAPTG state
+   machines run the first three shots and the D980 writer follows, with no
+   event injection: the firmware writes the second front mode 2→3 46 ms after
+   the first frame, the CAPTG state 19 handshake (C58, C59, C5A, C5B, C5C,
+   C5E) completes on its own, a third frame follows and the sequence returns
+   to standby. Still open: the CH+ drive-mode selection and the five
+   release settings are written through GDB (`0xA03D20ED0`, `0xA03D2965C`,
+   the TPJ `p2c` word and the settings calls), resource 0x44's other words
+   are still the opaque stream from `vr2270_010000.bi`, and only three
+   frames arrive before the firmware ends the sequence. Patch 0086's
+   `+0x3C` value is declared, not recovered sensor timing.
    `primary-d980-burst-model` remains a QEMU-paced diagnostic.
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
@@ -203,11 +206,12 @@ Detailed findings and limits:
   `power=on|off`). `power=off` now completes the full shutdown and power-down.
 - **SNOR_USER is synthetic.** The real factory parameter partition has not
   been read from a body. `snor_user_build.py` builds the bring-up image from
-  the firmware components; `snor_user_param_fix.py` applies three declared
+  the firmware components; `snor_user_param_fix.py` applies four declared
   synthetic unblocks (zero the object-34 loop counts, set `tpj` resource31
-  `+0x120` from `0xffffffff` to 1 for the CAPSEQ timeout path, and zero the
+  `+0x120` from `0xffffffff` to 1 for the CAPSEQ timeout path, zero the
   0x100-byte `vr` payload block at 0x46300100 that otherwise suppresses
-  normal-boot live-view); `snor_user_sensor_version.py` sets the Z5II sensor
+  normal-boot live-view, and write 7100 at `vr` resource 0x44 `+0x3C`
+  (0x4630043C) as the CAPTG C5A stage time); `snor_user_sensor_version.py` sets the Z5II sensor
   version field at record 0x63 `+0x117014` to `11 00`; and
   `snor_user_sensor_tables.py` writes the minimal record 0x63
   selector/parameter table. These are diagnostic inputs, not recovered
@@ -256,14 +260,22 @@ Detailed findings and limits:
   `sub_4DED674`, gated on `[0xA03D14F30] == 7`) that the scheduler
   `sub_4DE9008` arms on the `0x0E001000` multi-IO timer block through
   `sub_4DEA740`/`sub_4DEDCD8`. The C5A timer's length is
-  `10 × resource(0x44)[+0x28]` (`sub_4DE8A9C` → `sub_4DF4460(0x3D)`), and
-  resource 0x44 (`sub_4DF4394`) resolves to SNOR offset `0x980400`, which in
-  the synthetic image is program bytes, so the timer was armed for
-  `0xba2297cb` units; patching those bytes crashes the RTOS at boot. C59's
-  timer (500 units) and the ticks work. With `0084` on and only `0x2010005`
-  and `0x4190284` injected, the run reaches 3 D980 frames (CAPTG `19→22`,
-  CAPSEQ `5→6→7→8→10→11→12`); with no injection at all C5E is raised and
-  consumed and the chain stops at C5A.
+  `sub_4DE8B10()` = `10 × resource(0x44)[+0x3C]` microseconds (with
+  `[0xA03D14F58] == 0`; the neighbouring `sub_4DE8A9C` reads `+0x28` into
+  the engine150c plan word `0xA03D150CC`). Resource 0x44 (`sub_4DF4394`)
+  is `vr2270_010000.bi + 0x400` (SNOR offset `0x980400`), whose descriptor
+  never gets its loaded flag (the RAM copy at `0xa1bf5fcbc` stays zero), so
+  the firmware reads the SNOR bytes in place — and there the resource is an
+  opaque `f9`-tagged stream, so the timer was armed for `0xba229ae8`
+  microseconds. Patching `+0x28..+0x30` in the image crashed the body MCU at
+  boot, so patch `0086` only writes `+0x3C = 7100` (71 ms): the timer is
+  then armed for 71000 us, C5A is raised, SIG `0x400`/`0x2000` follow (C5B,
+  C5C), and with `0083` and `0084` on the run reaches 3 D980 frames with no
+  event injection (CAPTG `19→22`, CAPSEQ `5→6→7→8→10→11→12→13`, back to
+  standby within about 10 s). C59's timer (500 us) and the ticks work. The
+  ordering between the slot-9 completion and the zero-length `arm 0` step
+  (`sub_4DEA5A4`) is a race: in one run out of nine the completion landed
+  first and the chain stopped after C5E.
 - **RawAdBits and release-settings diagnostics.** `RawAdBits` is DSID 0x0508
   at `0xA03E9D010` (1 = 14-bit, 0 = 12-bit); the release interval table is
   at `0xA02B7CC90` (CH+ 12-bit column offset +8, 14-bit +12). In the current
@@ -323,7 +335,7 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 85-patch series builds
+Tag `v10.2.4` is upstream commit `3e0bcba1ca7d`. The 86-patch series builds
 with the commands above.
 
 `--disable-pvg` avoids QEMU 10.2.4's Apple graphics device on systems where
@@ -369,24 +381,26 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
       --tpj _tpj01_0210.bin --vr vr2270_010000.bi --out snor_user_raw.bin
   # snor_user_raw.bin sha256: c713102775d642963021c9db210711827b9d1f40f1a2b831bf137b528923111f
   python3 z5ii-tools/snor_user_param_fix.py snor_user_raw.bin snor_user_tmp.bin
-  # snor_user_tmp.bin sha256: 87b221f96e0ce43603f73f7173229405853b4c8b856fcc3c931f4fbd1623f336
+  # snor_user_tmp.bin sha256: 4ed9e05fc577d5b231f90c237f400812cbf14d572a905bdaf9967fb8ffd2158d
   python3 z5ii-tools/snor_user_sensor_version.py snor_user_tmp.bin snor_user_ver.bin
-  # snor_user_ver.bin sha256: 55721da452ee0df7e8e05d0d25de0c2e22e21b29546d5a0f81a7d03713db0cab
+  # snor_user_ver.bin sha256: c2bb60bd282f6e4e0fd0ef5024913ee79682f77b027460f3b5c3e32fc65f4050
   python3 z5ii-tools/snor_user_sensor_tables.py snor_user_ver.bin snor_user.bin
-  # snor_user.bin     sha256: f05b69826d4ca0b5e1fb4c6737b9379a3de648e820e330a4142b3485ccac5ca1
+  # snor_user.bin     sha256: a3a60f1bb193b229445f872b577bd80c1ad541b01867f233a28ac15c39773af4
   ```
 
   The builder lays out the ENDM subpartition sentinels, `_tpj01_0210.bin` at
   0x462e0000, `vr` at 0x46300000, the kernel at 0x46400000, the selected
   device tree at 0x469e0000 and the initramfs at 0x46a00000. The parameter
-  fix now applies three declared synthetic unblocks: it zeroes 12 bytes at
+  fix now applies four declared synthetic unblocks: it zeroes 12 bytes at
   `0x462edb2c..0x462edb37` (without it the RTOS's config builder treats
   `0xffffffff` as a loop count and wipes DRAM); sets `tpj` resource31
   `+0x120` at `0x462ebd20` from `0xffffffff` to 1 (otherwise the CAPSEQ
   timeout completion never arrives and normal shutdown stalls); and zeroes
   the 0x100-byte `vr` payload block at `0x46300100..0x463001ff` (with those
   opaque bytes present the RTOS boots but normal-boot live-view produces 0
-  frames). The sensor version fix writes `11 00` at record 0x63 `+0x117014`,
+  frames); and writes 7100 at `0x4630043c` (`vr` resource 0x44 `+0x3C`), the
+  CAPTG C5A stage time in 10 us units, without which the firmware's CH+
+  handshake never closes. The sensor version fix writes `11 00` at record 0x63 `+0x117014`,
   matching the Z5II check at runtime `0x41146D70` (the Z 6III `+0x117ab4`
   field is not read by this firmware) and clearing the capture-path error
   dialog. `snor_user_sensor_tables.py` fills the minimal record 0x63
@@ -629,6 +643,10 @@ the unreliable idle-breakpoint race.
 - Patch `0085` lets `z5ii_liveview.py` append extra `z9-capture-props` items
   from `Z5II_LIVEVIEW_PROPS` (`;`-separated), so the opt-in models of `0083`
   and `0084` can be enabled without editing the script.
+- Patch `0086` extends `snor_user_param_fix.py` with a fourth declared
+  unblock: `vr` resource 0x44 `+0x3C` (SNOR `0x98043c`) becomes 7100, the
+  CAPTG C5A stage time. The resulting `snor_user.bin` differs from the
+  previous one in those 4 bytes.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -660,6 +678,7 @@ the unreliable idle-breakpoint race.
 | 0083 | Z5II: re-arm the D980 writer on each firmware front mode 2 to 3 (opt-in) |
 | 0084 | Z5II: complete an event1508 front-slot one-shot for the CAPTG handshake |
 | 0085 | Z5II tools: append extra z9-capture-props with Z5II_LIVEVIEW_PROPS |
+| 0086 | Z5II tools: declare the vr resource 0x44 stage time for the CAPTG C5A flag |
 
 ## Acknowledgements
 

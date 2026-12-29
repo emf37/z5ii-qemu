@@ -38,6 +38,21 @@ Background (measured 2026-12-17 on QEMU Z5II, eg2270_0120i0.bi):
   without any GDB event injection (verified: 117 frames, 3 NV12/NV16
   outputs).  This is a declared synthetic input fix, not recovered VR data.
 
+  A fourth synthetic unblock lets the firmware's own CH+ handshake complete.
+  The `vr` component's resource 0x44 (0x46300400, SNOR offset 0x980400,
+  0x400 bytes) is the sensor timing table the release plan builder reads
+  (`sub_4DF4460` cases 0x39..0x48).  In the downloadable `vr2270_010000.bi`
+  those bytes are an opaque `f9`-tagged stream, not plain words, so the
+  CAPTG state-19 handshake stage timer for flag C5A (`sub_4DE8B10` ->
+  `sub_4DEDCD8`, length 10 x word[+0x3C] in microseconds) was armed for
+  about 52 minutes and the handshake never closed.  Writing 7100 (71 ms,
+  the CH+ 12-bit release interval) at +0x3C lets the firmware raise C5A
+  itself: on the CH+ path with patches 0083 and 0084 on, three D980 frames
+  arrive with no event injection.  Only +0x3C is declared; the other words
+  keep the file's values because they feed the engine150c plan block and
+  changing +0x28..+0x30 crashed the body MCU at boot.  This is a declared
+  timing value, not recovered sensor data.
+
   It is a diagnostic input, not recovered calibration.  Applied to the
   image from snor_user_build.py, the result is the 0x2680000-byte
   SNOR_USER image the machine boots with (sha256 recomputed below).
@@ -53,6 +68,8 @@ TPJ_CAPSEQ_ADDR = 0x462E0000 + 0xBC00 + 0x120  # resource 31 +0x120
 TPJ_CAPSEQ_VALUE = 1
 VR_LIVEVIEW_ADDR = 0x46300000 + 0x100          # vr payload after NikonBVR header
 VR_LIVEVIEW_LEN = 0x100
+VR_RES44_STAGE_ADDR = 0x46300000 + 0x400 + 0x3C  # vr resource 0x44 word +0x3C
+VR_RES44_STAGE_VALUE = 7100                      # 10 x 7100 us = 71 ms
 
 
 def sha(p):
@@ -84,11 +101,17 @@ def main():
     print("zeroed %#x..%#x (vr payload block; was %d nonzero bytes)"
           % (VR_LIVEVIEW_ADDR, VR_LIVEVIEW_ADDR + VR_LIVEVIEW_LEN - 1,
              sum(1 for b in vr_before if b)))
+    st_off = VR_RES44_STAGE_ADDR - SNOR_BASE
+    st_before = int.from_bytes(data[st_off:st_off + 4], "little")
+    data[st_off:st_off + 4] = VR_RES44_STAGE_VALUE.to_bytes(4, "little")
+    print("patched %#x (vr resource 0x44 +0x3C, C5A stage time): 0x%08x -> 0x%08x"
+          % (VR_RES44_STAGE_ADDR, st_before, VR_RES44_STAGE_VALUE))
     dst.write_bytes(bytes(data))
     print("in  sha256 %s" % sha(src))
     print("out sha256 %s" % sha(dst))
     print("classification: synthetic unblock (object-34 counts, tpj CAPSEQ "
-          "field, vr payload block), not recovered calibration")
+          "field, vr payload block, vr resource 0x44 stage time), not "
+          "recovered calibration")
 
 
 if __name__ == "__main__":
