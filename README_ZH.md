@@ -12,16 +12,17 @@ Z5II 的 RTOS 跑在三个 Cortex-A53 核上，Linux 跑在第四个核上，真
 本仓库不包含任何相机固件或来自相机的数据。
 
 ```
-patches/     88 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
+patches/     89 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
 z5ii-tools/  本 README 用到的脚本，随补丁一同加入
 SHA256SUMS   机器点亮所依据的固件文件的哈希
 COPYING      GNU General Public License version 2
 ```
 
-补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0088 是 Z5II 的
+补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0089 是 Z5II 的
 点亮、显示、交接、实时取景状态、工具、SNOR 回写、实时取景/保存、真实 MCU 按键、RTOS CPU3 交接、
 关机、SD 握手、回放 YUV 绘制、静帧捕获 front 请求、CH+ 诊断节拍、SD 插槽 1 存储、
-板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录等补丁。
+板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录
+以及 I2C 眼传感器与 0x8A 触摸复位修复等补丁。
 下面的命令在打好补丁的 QEMU 源码树里运行，那里有同一份 `z5ii-tools/` 目录。
 当 `Z5II_FW` 和 `Z5II_UI_QEMU` 指向你的固件目录和 QEMU 可执行文件时，
 这些 Python 脚本也可以直接从本仓库的副本运行。
@@ -55,7 +56,10 @@ COPYING      GNU General Public License version 2
   `iso`（`0x16`）、`fn`（`0x3b`）、`exp-comp`（`0x15`）、`half`（`0x07`）、
   `af-on`（`0x1b`）和 `play`（`0x44`）。ex2270 的按键任务不轮询 Z 6III 的 FMPI2C1 扩展器：
   它扫描一个 5x6 的低有效 GPIO 矩阵（行 PF2..PF6，列 PF7..PF12），外加直连的低有效 GPIO 按键。
-- **触摸路由。** Z5II 固件在 I2C bank 3（地址 `0x38` 和 `0x48`）上的触摸探测被路由到共享的触摸模型。
+- **触摸路由与 I2C bank 3 传感器。** 背屏触摸控制器位于 I2C bank 0 地址 `0x55`（与 Z 6III 一致），
+  复位/供电同时支持 GPIO port 9 bit 15（`0x8C`）与 Z5II 板级选择脚 bit 13（`0x8A`）。
+  I2C bank 3 上的 `0x48`（环境温度，补丁 `0081`）和 `0x38`（`EyeSensorDeviceS` 取景器眼传感器，
+  补丁 `0089`）由独立的最小替身处理，不再别名到触摸模型。
 - **SNOR_USER 回写。** 通过串行 NOR 控制器发出的擦除和页编程现在会以相同偏移回写到
   `snor-user=` 镜像文件（`snor-user-save=on`，默认）。固件把设置日志和掉电 RAM 转储
   存在 SNOR_USER 里，所以这些写入不会再随 QEMU 退出而消失。和 `nand=` 一样，每次运行
@@ -522,6 +526,10 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 - 补丁 `0086` 给 `snor_user_param_fix.py` 增加第四项声明式解锁：`vr` 资源 0x44 的
   `+0x3C`（SNOR `0x98043c`）变为 7100，即 CAPTG 的 C5A 阶段时长。生成的 `snor_user.bin`
   与之前的镜像只差这 4 个字节。
+- 补丁 `0089` 将 I2C bank 3 地址 `0x38`（`EyeSensorDeviceS` 取景器眼传感器）从 `i2c_to_touch[]`
+  拆出为最小的 `DECLARED` 寄存器组替身，使触摸路由严格保留在 bank 0 `0x55`，并在
+  `z63_gpio_write()` 中同时监听 GPIO port 9 bit 15（`0x8C`）和 bit 13（`0x8A`，已在 Z5II 实机
+  确认的板级触摸复位脚）。由 [@ye602a](https://github.com/ye602a) 贡献。
 - 提交信息里带着每个建模行为背后的固件地址。任何硬件可能提出异议的断言在源码里都标有
   `DECLARED`。
 
@@ -555,6 +563,7 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 | 0086 | Z5II 工具：为 CAPTG 的 C5A 标志声明 vr 资源 0x44 的阶段时长 |
 | 0087 | Z5II 工具：SNOR 设置存储记录写入、TPJ p2c 解锁、声明式设置 |
 | 0088 | Z5II 工具：零 poke CH+ 回归探针（capmap125）与 open item 修正 |
+| 0089 | Z5II：拆分 I2C bank 3 0x38 眼传感器并支持 0x8A 触摸复位脚 |
 
 ## 致谢
 

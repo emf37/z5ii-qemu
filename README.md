@@ -16,19 +16,19 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     88 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     89 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0088 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0089 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
 board/UI and synthetic-MCU transport fix, firmware-native CH+ re-arm, CAPTG
-C5A stage-time and SNOR settings-store record patches.
+C5A stage-time, SNOR settings-store record and I2C eye-sensor/touch-reset patches.
 The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
@@ -75,8 +75,12 @@ scripts also run from this repository's copy when `Z5II_FW` and
   ex2270 key task does not poll the Z 6III FMPI2C1 expanders: it scans a 5x6
   active-low GPIO matrix on PF2..PF6 rows and PF7..PF12 columns plus direct
   active-low GPIO keys.
-- **Touch routing.** The Z5II firmware's touch probes on I2C bank 3
-  (addresses `0x38` and `0x48`) are routed to the shared touch model.
+- **Touch routing and I2C bank 3 sensors.** The rear touch controller lives
+  on I2C bank 0 address `0x55` (matching Z 6III), powered/reset by GPIO
+  port 9 bit 15 (`0x8C`) or bit 13 (`0x8A`, the Z5II board-strap pin). I2C
+  bank 3 addresses `0x48` (ambient temperature, patch `0081`) and `0x38`
+  (`EyeSensorDeviceS` EVF eye proximity sensor, patch `0089`) are handled by
+  separate minimal stand-ins instead of aliasing the touch model.
 - **SNOR_USER write-back.** Erases and page programs issued through the
   serial-NOR controller are now written back to the `snor-user=` image
   file at the same offset (`snor-user-save=on`, the default). The
@@ -676,6 +680,12 @@ the unreliable idle-breakpoint race.
   unblock: `vr` resource 0x44 `+0x3C` (SNOR `0x98043c`) becomes 7100, the
   CAPTG C5A stage time. The resulting `snor_user.bin` differs from the
   previous one in those 4 bytes.
+- Patch `0089` splits I2C bank 3 address `0x38` (`EyeSensorDeviceS`, EVF eye
+  proximity sensor) off `i2c_to_touch[]` into a minimal `DECLARED`
+  register-file stand-in so touch routing stays strictly on bank 0 `0x55`,
+  and watches both GPIO port 9 bit 15 (`0x8C`) and bit 13 (`0x8A`, the
+  Z5II board-strap touch reset pin verified on hardware) in
+  `z63_gpio_write()`. Contributed by [@ye602a](https://github.com/ye602a).
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -710,6 +720,7 @@ the unreliable idle-breakpoint race.
 | 0086 | Z5II tools: declare the vr resource 0x44 stage time for the CAPTG C5A flag |
 | 0087 | Z5II tools: SNOR setting-store record writer, TPJ p2c unblock, declarative settings |
 | 0088 | Z5II tools: zero-poke CH+ regression probe (capmap125) and open item correction |
+| 0089 | Z5II: split I2C bank 3 0x38 eye sensor and accept 0x8A touch reset |
 
 ## Acknowledgements
 
