@@ -53,6 +53,14 @@ Background (measured 2026-12-17 on QEMU Z5II, eg2270_0120i0.bi):
   changing +0x28..+0x30 crashed the body MCU at boot.  This is a declared
   timing value, not recovered sensor data.
 
+  A fifth synthetic unblock clears the TPJ resource-31 word at +0x2C (SNOR
+  0x96BC2C): the word the CAPSEQ path reads through *(0xA03D159A8) when it
+  builds its plan.  In the synthesized TPJ resource 31 it holds the
+  0x10101010 fill; clearing it to 0 is what the CAPSEQ state machine needs
+  before it can settle on states 5/19 and reach the CH+ first frame.  Same
+  resource 31 as the +0x120 field above (its file image is a 0xFF tail of
+  _tpj01_0210.bin, so the value is declared, not recovered TPJ data).
+
   It is a diagnostic input, not recovered calibration.  Applied to the
   image from snor_user_build.py, the result is the 0x2680000-byte
   SNOR_USER image the machine boots with (sha256 recomputed below).
@@ -70,6 +78,8 @@ VR_LIVEVIEW_ADDR = 0x46300000 + 0x100          # vr payload after NikonBVR heade
 VR_LIVEVIEW_LEN = 0x100
 VR_RES44_STAGE_ADDR = 0x46300000 + 0x400 + 0x3C  # vr resource 0x44 word +0x3C
 VR_RES44_STAGE_VALUE = 7100                      # 10 x 7100 us = 71 ms
+TPJ_P2C_ADDR = 0x462E0000 + 0xBC00 + 0x2C       # resource 31 +0x2C (plan word)
+TPJ_P2C_VALUE = 0
 
 
 def sha(p):
@@ -106,12 +116,17 @@ def main():
     data[st_off:st_off + 4] = VR_RES44_STAGE_VALUE.to_bytes(4, "little")
     print("patched %#x (vr resource 0x44 +0x3C, C5A stage time): 0x%08x -> 0x%08x"
           % (VR_RES44_STAGE_ADDR, st_before, VR_RES44_STAGE_VALUE))
+    p2c_off = TPJ_P2C_ADDR - SNOR_BASE
+    p2c_before = int.from_bytes(data[p2c_off:p2c_off + 4], "little")
+    data[p2c_off:p2c_off + 4] = TPJ_P2C_VALUE.to_bytes(4, "little")
+    print("patched %#x (tpj resource31 +0x2C, CH+ plan word): 0x%08x -> 0x%08x"
+          % (TPJ_P2C_ADDR, p2c_before, TPJ_P2C_VALUE))
     dst.write_bytes(bytes(data))
     print("in  sha256 %s" % sha(src))
     print("out sha256 %s" % sha(dst))
     print("classification: synthetic unblock (object-34 counts, tpj CAPSEQ "
-          "field, vr payload block, vr resource 0x44 stage time), not "
-          "recovered calibration")
+          "field, vr payload block, vr resource 0x44 stage time, tpj "
+          "resource31 +0x2C plan word), not recovered calibration")
 
 
 if __name__ == "__main__":

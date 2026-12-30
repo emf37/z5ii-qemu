@@ -18,7 +18,7 @@ SHA256SUMS   机器点亮所依据的固件文件的哈希
 COPYING      GNU General Public License version 2
 ```
 
-补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0086 是 Z5II 的
+补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0087 是 Z5II 的
 点亮、显示、交接、实时取景状态、工具、SNOR 回写、实时取景/保存、真实 MCU 按键、RTOS CPU3 交接、
 关机、SD 握手、回放 YUV 绘制、静帧捕获 front 请求、CH+ 诊断节拍、SD 插槽 1 存储、
 板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长等补丁。
@@ -102,9 +102,13 @@ COPYING      GNU General Public License version 2
    镜像后，固件自己的 CAPSEQ 和 CAPTG 状态机会跑出前三枪，D980 写入器随之跟进，
    **不需要任何事件注射**：固件在首帧之后 46 ms 写出第二个 front 模式 2→3，
    CAPTG 状态 19 的握手（C58、C59、C5A、C5B、C5C、C5E）自行完成，随后是第三帧，
-   序列回到待机。仍未解决：CH+ 驱动模式的选择和五个释放设置仍是通过 GDB 写入的
-   （`0xA03D20ED0`、`0xA03D2965C`、TPJ 的 `p2c` 字和设置调用），资源 0x44 的其余字仍是
-   `vr2270_010000.bi` 里的不透明数据流，而且固件在第三帧之后就结束序列。
+   序列回到待机。仍未解决：仍有一个运行期字经 GDB 写入，`0xA03D2965C`
+   （`sub_4E66014` 的 capture-plan 状态；它的 change-list 项 `0x4002216` 能到
+   `0xA03D20ED4`，但固件只有走完整变更通知路径才会把它升到 17），资源 0x44 的其余字
+   仍是 `vr2270_010000.bi` 里的不透明数据流，而且固件在第三帧之后就结束序列。
+   五个释放设置和 TPJ 的 `p2c` 字已经不再需要 GDB：`snor_user_record.py` 把它们
+   写进 SNOR 设置存储（记录 0x10 的 block 2..7 / block 10），
+   `snor_user_param_fix.py` 把 `tpj` 资源 31 的 `+0x2C` 清零；`0xA03D20ED0` 实际不需要。
    补丁 0086 的 `+0x3C` 值是声明的，不是恢复出的传感器时序。
    `primary-d980-burst-model` 仍然只是一个 QEMU 节拍的诊断模型。
 2. **自然的单张静帧释放** —— 仅靠按键的释放能到达第一个 D980 帧，然后停在
@@ -149,13 +153,18 @@ COPYING      GNU General Public License version 2
   （`dial-main`、`dial-sub`、`mode=`、`lever=`、`power=on|off`）。`power=off` 现在会完成
   完整的关机和掉电。
 - **SNOR_USER 是合成的。** 真实的出厂参数分区还没有从机身读取过。`snor_user_build.py`
-  用固件组件构建点亮用镜像；`snor_user_param_fix.py` 施加四项声明式的合成解锁
+  用固件组件构建点亮用镜像；`snor_user_param_fix.py` 施加五项声明式的合成解锁
   （把对象 34 的循环计数清零；把 `tpj` 资源 31 的 `+0x120` 从 `0xffffffff` 改成 1，
   供 CAPSEQ 超时路径使用；把 `0x46300100` 处 0x100 字节的 `vr` 载荷块清零，
   否则它会压制正常启动的实时取景；在 `vr` 资源 0x44 的 `+0x3C`（`0x4630043C`）写入
-  7100，作为 CAPTG 的 C5A 阶段时长）；`snor_user_sensor_version.py` 把记录 0x63
+  7100，作为 CAPTG 的 C5A 阶段时长；把 `tpj` 资源 31 的 `+0x2C`（`0x462EBC2C`）从
+  0x10101010 填值清成 0，即 CAPSEQ 经 `*(0xA03D159A8)` 读取的 CH+ 计划字，没有它是
+  CAPSEQ 的 5/19 状态稳定不下来的原因）；`snor_user_sensor_version.py` 把记录 0x63
   `+0x117014` 处的 Z5II 传感器版本字段设为 `11 00`；`snor_user_sensor_tables.py`
-  写入最小的记录 0x63 选择器/参数表。这些都是诊断用输入，不是恢复出的校准或单机数据。
+  写入最小的记录 0x63 选择器/参数表；`snor_user_record.py` 写入 SNOR 设置存储记录
+  0x10（两个 bank，block 2..7 与 block 10 的声明字段）和 0x57，让固件自己的设置
+  加载器接受这个镜像（记录 0x10 是设置块存储；`sub_4EA10CC` 还要求记录 0x57 也
+  有效，否则整条设置记录都被拒绝）。这些都是诊断用输入，不是恢复出的校准或单机数据。
 - **CH+ 连拍释放仍是诊断模型，不是固件原生的链路。** 在测试的 CH+ 路径上，固件让
   `engine150c` 保持在掩码 `0x7f1f`，并在 `0xA03D20610` 写入释放计划（CH+ 12 位 71 ms，
   14 位 89 ms）。释放事件 `0x40D000C` 状态 2 经 `sub_4E4F7FC`、`sub_4E03914/39E8` 和
@@ -245,7 +254,7 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-标签 `v10.2.4` 对应上游提交 `3e0bcba1ca7d`。86 个补丁的系列可以用上面的命令构建。
+标签 `v10.2.4` 对应上游提交 `3e0bcba1ca7d`。87 个补丁的系列可以用上面的命令构建。
 
 `--disable-pvg` 是为了在 SDK 里已没有 `PGTask_t` 的系统（macOS 27）上避开 QEMU 10.2.4 的
 Apple 图形设备；本机器不使用该设备。共享源码树需要 glib、pixman、libfdt（dtc）、
@@ -291,23 +300,32 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
   # snor_user_ver.bin sha256: c2bb60bd282f6e4e0fd0ef5024913ee79682f77b027460f3b5c3e32fc65f4050
   python3 z5ii-tools/snor_user_sensor_tables.py snor_user_ver.bin snor_user.bin
   # snor_user.bin     sha256: a3a60f1bb193b229445f872b577bd80c1ad541b01867f233a28ac15c39773af4
+  python3 z5ii-tools/snor_user_record.py snor_user.bin snor_user_rec.bin
+  # snor_user_rec.bin sha256: f1c3f5107ce51af365b9cd28127d0774c1852bc0fe2d9c1b62e267b6ec93117e
   ```
 
   构建器布好 ENDM 子分区哨兵，把 `_tpj01_0210.bin` 放在 0x462e0000、`vr` 放在 0x46300000、
   内核放在 0x46400000、选定的设备树放在 0x469e0000、initramfs 放在 0x46a00000。
-  参数修复现在施加四项声明式的合成解锁：把 `0x462edb2c..0x462edb37` 的 12 字节清零
+  参数修复现在施加五项声明式的合成解锁：把 `0x462edb2c..0x462edb37` 的 12 字节清零
   （不这样做，RTOS 的配置构建器会把 `0xffffffff` 当作循环计数并冲掉 DRAM）；
   把 `0x462ebd20` 处 `tpj` 资源 31 的 `+0x120` 从 `0xffffffff` 改成 1
   （否则 CAPSEQ 超时完成永远不会到来，正常关机会卡住）；把 `0x46300100..0x463001ff`
   处 0x100 字节的 `vr` 载荷块清零（保留这些不透明字节时 RTOS 能启动，
   但正常启动的实时取景产出 0 帧）；在 `0x4630043c`（`vr` 资源 0x44 的 `+0x3C`）写入
-  7100，即以 10 µs 为单位的 CAPTG C5A 阶段时长，没有它固件的 CH+ 握手永远不会闭合。
+  7100，即以 10 µs 为单位的 CAPTG C5A 阶段时长，没有它固件的 CH+ 握手永远不会闭合；
+  把 `0x462ebc2c` 处 `tpj` 资源 31 的 `+0x2C` 从 0x10101010 填值清成 0
+  （CAPSEQ 经 `*(0xA03D159A8)` 读的 CH+ 计划字，没有它 CAPSEQ 的 5/19 状态稳定不下来）。
   传感器版本修复在记录 0x63 `+0x117014` 写入 `11 00`，
   与运行时 `0x41146D70` 处的 Z5II 检查一致（Z 6III 的 `+0x117ab4` 字段这个固件不读），
   并清掉捕获路径的错误对话框。`snor_user_sensor_tables.py` 填入最小的记录 0x63
   实时取景表（`+0x10EAB0` 处的选择器字节全部指向 `+0x10EAD0` 的条目 1，大小 1024，
   模式 0）；当该选择器为零时，运行时 `0x41147D88` 处的实时取景配置读取器会出错。
-  一份来自相机的真实单机 SNOR_USER 转储可以替换这个合成镜像。
+  `snor_user_record.py` 写入 SNOR 设置存储记录 0x10（0x45e00000 与 0x461e0000 两个 bank，
+  154 块，block 2..7 带释放设置、block 10 是 `DSC ` 组）和记录 0x57（0x46c20000，
+  0x317f0 字节），两者都会被固件加载器在 `sub_4EA10CC` 里校验；没有记录 0x57 整条
+  设置记录都会被拒绝，`A03D34710` 一直是 0。声明字段设置 release_category=1、
+  selftimer_flag=0、continuous_submode=2（block 2..7 六份都写）、RawAdBits=0、
+  SilentPhotography=1。一份来自相机的真实单机 SNOR_USER 转储可以替换这个合成镜像。
   每次运行用各自的副本：在 `snor-user-save=on`（默认）下，固件的设置日志写入会回写到这个文件。
 
 - **NAND 镜像**（`nand=`）。固件用自己的代码把 LI 容器写进 ANAND 卷 0：
@@ -532,6 +550,7 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 | 0084 | Z5II：为 CAPTG 握手完成 event1508 front 槽的单次触发 |
 | 0085 | Z5II 工具：用 Z5II_LIVEVIEW_PROPS 追加额外的 z9-capture-props |
 | 0086 | Z5II 工具：为 CAPTG 的 C5A 标志声明 vr 资源 0x44 的阶段时长 |
+| 0087 | Z5II 工具：SNOR 设置存储记录写入、TPJ p2c 解锁、声明式设置 |
 
 ## 致谢
 

@@ -16,14 +16,14 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     86 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     87 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0086 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0087 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
@@ -141,13 +141,18 @@ Open items, in priority order:
    event injection: the firmware writes the second front mode 2→3 46 ms after
    the first frame, the CAPTG state 19 handshake (C58, C59, C5A, C5B, C5C,
    C5E) completes on its own, a third frame follows and the sequence returns
-   to standby. Still open: the CH+ drive-mode selection and the five
-   release settings are written through GDB (`0xA03D20ED0`, `0xA03D2965C`,
-   the TPJ `p2c` word and the settings calls), resource 0x44's other words
-   are still the opaque stream from `vr2270_010000.bi`, and only three
-   frames arrive before the firmware ends the sequence. Patch 0086's
-   `+0x3C` value is declared, not recovered sensor timing.
-   `primary-d980-burst-model` remains a QEMU-paced diagnostic.
+   to standby. Still open: one runtime word is still written through GDB,
+   `0xA03D2965C` (the `sub_4E66014` capture-plan state; its change-list
+   entry `0x4002216` reaches `0xA03D20ED4` but the firmware raises 17 only
+   on the full change notification path), resource 0x44's other words are
+   still the opaque stream from `vr2270_010000.bi`, and only three frames
+   arrive before the firmware ends the sequence. The five release settings
+   and the TPJ `p2c` word no longer need GDB: `snor_user_record.py` writes
+   them into the SNOR setting store (record 0x10 block 2..7 / block 10)
+   and `snor_user_param_fix.py` clears `tpj` resource31 `+0x2C`;
+   `0xA03D20ED0` turned out not to be needed. Patch 0086's `+0x3C` value is
+   declared, not recovered sensor timing. `primary-d980-burst-model` remains
+   a QEMU-paced diagnostic.
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
    write-back currently require injecting the still job events `0x4110004`,
@@ -206,15 +211,20 @@ Detailed findings and limits:
   `power=on|off`). `power=off` now completes the full shutdown and power-down.
 - **SNOR_USER is synthetic.** The real factory parameter partition has not
   been read from a body. `snor_user_build.py` builds the bring-up image from
-  the firmware components; `snor_user_param_fix.py` applies four declared
+  the firmware components; `snor_user_param_fix.py` applies five declared
   synthetic unblocks (zero the object-34 loop counts, set `tpj` resource31
   `+0x120` from `0xffffffff` to 1 for the CAPSEQ timeout path, zero the
   0x100-byte `vr` payload block at 0x46300100 that otherwise suppresses
-  normal-boot live-view, and write 7100 at `vr` resource 0x44 `+0x3C`
-  (0x4630043C) as the CAPTG C5A stage time); `snor_user_sensor_version.py` sets the Z5II sensor
-  version field at record 0x63 `+0x117014` to `11 00`; and
+  normal-boot live-view, write 7100 at `vr` resource 0x44 `+0x3C`
+  (0x4630043C) as the CAPTG C5A stage time, and clear `tpj` resource31
+  `+0x2C` (0x462EBC2C) from the 0x10101010 fill to 0); `snor_user_sensor_version.py` sets the Z5II sensor
+  version field at record 0x63 `+0x117014` to `11 00`;
   `snor_user_sensor_tables.py` writes the minimal record 0x63
-  selector/parameter table. These are diagnostic inputs, not recovered
+  selector/parameter table; and `snor_user_record.py` writes the SNOR
+  setting-store records 0x10 (both banks, block 2..7 and block 10 declared
+  fields) and 0x57 so the firmware's own settings loader accepts the image
+  (record 0x10 is the settings block store; `sub_4EA10CC` rejects it unless
+  record 0x57 is valid as well). These are diagnostic inputs, not recovered
   calibration or per-unit data.
 - **CH+ continuous release is still a diagnostic model, not a firmware-native
   chain.** On the tested CH+ path the firmware keeps `engine150c` at mask
@@ -386,27 +396,40 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
   # snor_user_ver.bin sha256: c2bb60bd282f6e4e0fd0ef5024913ee79682f77b027460f3b5c3e32fc65f4050
   python3 z5ii-tools/snor_user_sensor_tables.py snor_user_ver.bin snor_user.bin
   # snor_user.bin     sha256: a3a60f1bb193b229445f872b577bd80c1ad541b01867f233a28ac15c39773af4
+  python3 z5ii-tools/snor_user_record.py snor_user.bin snor_user_rec.bin
+  # snor_user_rec.bin sha256: f1c3f5107ce51af365b9cd28127d0774c1852bc0fe2d9c1b62e267b6ec93117e
   ```
 
   The builder lays out the ENDM subpartition sentinels, `_tpj01_0210.bin` at
   0x462e0000, `vr` at 0x46300000, the kernel at 0x46400000, the selected
   device tree at 0x469e0000 and the initramfs at 0x46a00000. The parameter
-  fix now applies four declared synthetic unblocks: it zeroes 12 bytes at
+  fix now applies five declared synthetic unblocks: it zeroes 12 bytes at
   `0x462edb2c..0x462edb37` (without it the RTOS's config builder treats
   `0xffffffff` as a loop count and wipes DRAM); sets `tpj` resource31
   `+0x120` at `0x462ebd20` from `0xffffffff` to 1 (otherwise the CAPSEQ
   timeout completion never arrives and normal shutdown stalls); and zeroes
   the 0x100-byte `vr` payload block at `0x46300100..0x463001ff` (with those
   opaque bytes present the RTOS boots but normal-boot live-view produces 0
-  frames); and writes 7100 at `0x4630043c` (`vr` resource 0x44 `+0x3C`), the
+  frames); writes 7100 at `0x4630043c` (`vr` resource 0x44 `+0x3C`), the
   CAPTG C5A stage time in 10 us units, without which the firmware's CH+
-  handshake never closes. The sensor version fix writes `11 00` at record 0x63 `+0x117014`,
+  handshake never closes; and clears `tpj` resource31 `+0x2C` at
+  `0x462ebc2c` from 0x10101010 to 0 (the CH+ plan word the CAPSEQ path
+  reads through `*(0xA03D159A8)`, without which CAPSEQ never settles on
+  states 5/19). The sensor version fix writes `11 00` at record 0x63 `+0x117014`,
   matching the Z5II check at runtime `0x41146D70` (the Z 6III `+0x117ab4`
   field is not read by this firmware) and clearing the capture-path error
   dialog. `snor_user_sensor_tables.py` fills the minimal record 0x63
   live-view table (selector bytes at `+0x10EAB0` all point at entry 1 at
   `+0x10EAD0`, with size 1024 and mode 0); the live-view config reader at
-  runtime `0x41147D88` faults when that selector is zero. A real per-unit
+  runtime `0x41147D88` faults when that selector is zero.
+  `snor_user_record.py` writes the SNOR setting store records 0x10 (banks
+  at 0x45e00000 and 0x461e0000, 154 blocks, block 2..7 blocks carry the
+  release settings and block 10 the `DSC ` group) and 0x57 (0x46c20000,
+  0x317f0 bytes), both of which the firmware's loader validates in
+  `sub_4EA10CC`; without record 0x57 the whole settings record is rejected
+  and `A03D34710` stays 0. The declared fields set release_category=1,
+  selftimer_flag=0, continuous_submode=2 (all six block-2 copies), RawAdBits=0
+  and SilentPhotography=1. A real per-unit
   SNOR_USER dump from a camera would replace the synthetic image.
   Give each run its own copy: with `snor-user-save=on` (default) the
   firmware's settings-journal writes are written back to this file.
@@ -679,6 +702,7 @@ the unreliable idle-breakpoint race.
 | 0084 | Z5II: complete an event1508 front-slot one-shot for the CAPTG handshake |
 | 0085 | Z5II tools: append extra z9-capture-props with Z5II_LIVEVIEW_PROPS |
 | 0086 | Z5II tools: declare the vr resource 0x44 stage time for the CAPTG C5A flag |
+| 0087 | Z5II tools: SNOR setting-store record writer, TPJ p2c unblock, declarative settings |
 
 ## Acknowledgements
 
