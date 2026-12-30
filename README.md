@@ -142,9 +142,10 @@ Open items, in priority order:
    runs that path with **no runtime state pokes**: the five release settings
    come from the SNOR record 0x10, the TPJ `p2c` word from
    `snor_user_param_fix.py`, and `0xA03D2965C` becomes 0x11 (17) by itself
-   when the firmware's change-flag dispatcher `sub_4E3710C(0x40E93A14,
-   0x1000)` runs for the `0x4002216` entry (the probe only marks that
-   change-list entry and its storage through GDB; it never writes `2965C`).
+   when the firmware's change-flag dispatcher
+   `sub_4E3710C(0x40E93A14, 0x1000)` runs for the `0x4002216` entry (the
+   probe only marks that change-list entry and its storage through GDB; it
+   never writes `2965C`).
    The dispatch's bit-96 edge clears the ready bit `0xA03D2942C`; the probe
    re-asserts it by calling the firmware's own ready-event entry
    `sub_4E5FCE4(0x60)`. Pressing the shutter then reaches `B184=14`, the
@@ -426,7 +427,7 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
   runtime `0x41147D88` faults when that selector is zero.
   `snor_user_record.py` writes the SNOR setting store records 0x10 (banks
   at 0x45e00000 and 0x461e0000, 154 blocks, block 2..7 blocks carry the
-  release settings and block 10 the `DSC ` group) and 0x57 (0x46c20000,
+  release settings and block 10 the `DSC\0` group) and 0x57 (0x46c20000,
   0x317f0 bytes), both of which the firmware's loader validates in
   `sub_4EA10CC`; without record 0x57 the whole settings record is rejected
   and `A03D34710` stays 0. The declared fields set release_category=1,

@@ -321,7 +321,7 @@ f768b7ef0a6150ab93a97738b664f7de2ef58475b00c6b948f7cb0b566a02908  vr2270_010000.
   实时取景表（`+0x10EAB0` 处的选择器字节全部指向 `+0x10EAD0` 的条目 1，大小 1024，
   模式 0）；当该选择器为零时，运行时 `0x41147D88` 处的实时取景配置读取器会出错。
   `snor_user_record.py` 写入 SNOR 设置存储记录 0x10（0x45e00000 与 0x461e0000 两个 bank，
-  154 块，block 2..7 带释放设置、block 10 是 `DSC ` 组）和记录 0x57（0x46c20000，
+  154 块，block 2..7 带释放设置、block 10 是 `DSC\0` 组）和记录 0x57（0x46c20000，
   0x317f0 字节），两者都会被固件加载器在 `sub_4EA10CC` 里校验；没有记录 0x57 整条
   设置记录都会被拒绝，`A03D34710` 一直是 0。声明字段设置 release_category=1、
   selftimer_flag=0、continuous_submode=2（block 2..7 六份都写）、RawAdBits=0、
