@@ -16,19 +16,19 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     87 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     88 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0087 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0088 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
-board/UI and synthetic-MCU transport fix, firmware-native CH+ re-arm and CAPTG
-C5A stage-time patches.
+board/UI and synthetic-MCU transport fix, firmware-native CH+ re-arm, CAPTG
+C5A stage-time and SNOR settings-store record patches.
 The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
@@ -136,23 +136,25 @@ Open items, in priority order:
 1. **Firmware-native CH+ continuous capture** — with
    `primary-d980-native-burst-model=on` (patch `0083`),
    `event1508-front-slot-model=on` (patch `0084`) and the SNOR_USER image
-   from patch `0086`'s tool, the firmware's own CAPSEQ and CAPTG state
-   machines run the first three shots and the D980 writer follows, with no
-   event injection: the firmware writes the second front mode 2→3 46 ms after
-   the first frame, the CAPTG state 19 handshake (C58, C59, C5A, C5B, C5C,
-   C5E) completes on its own, a third frame follows and the sequence returns
-   to standby. Still open: one runtime word is still written through GDB,
-   `0xA03D2965C` (the `sub_4E66014` capture-plan state; its change-list
-   entry `0x4002216` reaches `0xA03D20ED4` but the firmware raises 17 only
-   on the full change notification path), resource 0x44's other words are
-   still the opaque stream from `vr2270_010000.bi`, and only three frames
-   arrive before the firmware ends the sequence. The five release settings
-   and the TPJ `p2c` word no longer need GDB: `snor_user_record.py` writes
-   them into the SNOR setting store (record 0x10 block 2..7 / block 10)
-   and `snor_user_param_fix.py` clears `tpj` resource31 `+0x2C`;
-   `0xA03D20ED0` turned out not to be needed. Patch 0086's `+0x3C` value is
-   declared, not recovered sensor timing. `primary-d980-burst-model` remains
-   a QEMU-paced diagnostic.
+   from `snor_user_record.py` (patch `0087`), the firmware's own CAPSEQ and
+   CAPTG state machines run the first three shots and the D980 writer
+   follows. The probe `z5ii-tools/chplus_probes/capmap125.py` (patch `0088`)
+   runs that path with **no runtime state pokes**: the five release settings
+   come from the SNOR record 0x10, the TPJ `p2c` word from
+   `snor_user_param_fix.py`, and `0xA03D2965C` becomes 0x11 (17) by itself
+   when the firmware's change-flag dispatcher `sub_4E3710C(0x40E93A14,
+   0x1000)` runs for the `0x4002216` entry (the probe only marks that
+   change-list entry and its storage through GDB; it never writes `2965C`).
+   The dispatch's bit-96 edge clears the ready bit `0xA03D2942C`; the probe
+   re-asserts it by calling the firmware's own ready-event entry
+   `sub_4E5FCE4(0x60)`. Pressing the shutter then reaches `B184=14`, the
+   first frame, the second front mode 2→3 46 ms later, the CAPTG state 19
+   handshake (C58, C59, C5A, C5B, C5C, C5E), the third frame and a return
+   to standby. Still open: resource 0x44's other words are still the opaque
+   stream from `vr2270_010000.bi`, and only three frames arrive before the
+   firmware ends the sequence. Patch 0086's `+0x3C` value is declared, not
+   recovered sensor timing. `primary-d980-burst-model` remains a QEMU-paced
+   diagnostic.
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
    write-back currently require injecting the still job events `0x4110004`,
@@ -703,6 +705,7 @@ the unreliable idle-breakpoint race.
 | 0085 | Z5II tools: append extra z9-capture-props with Z5II_LIVEVIEW_PROPS |
 | 0086 | Z5II tools: declare the vr resource 0x44 stage time for the CAPTG C5A flag |
 | 0087 | Z5II tools: SNOR setting-store record writer, TPJ p2c unblock, declarative settings |
+| 0088 | Z5II tools: zero-poke CH+ regression probe (capmap125) and open item correction |
 
 ## Acknowledgements
 

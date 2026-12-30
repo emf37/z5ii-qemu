@@ -12,16 +12,16 @@ Z5II 的 RTOS 跑在三个 Cortex-A53 核上，Linux 跑在第四个核上，真
 本仓库不包含任何相机固件或来自相机的数据。
 
 ```
-patches/     86 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
+patches/     88 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
 z5ii-tools/  本 README 用到的脚本，随补丁一同加入
 SHA256SUMS   机器点亮所依据的固件文件的哈希
 COPYING      GNU General Public License version 2
 ```
 
-补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0087 是 Z5II 的
+补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0088 是 Z5II 的
 点亮、显示、交接、实时取景状态、工具、SNOR 回写、实时取景/保存、真实 MCU 按键、RTOS CPU3 交接、
 关机、SD 握手、回放 YUV 绘制、静帧捕获 front 请求、CH+ 诊断节拍、SD 插槽 1 存储、
-板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长等补丁。
+板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录等补丁。
 下面的命令在打好补丁的 QEMU 源码树里运行，那里有同一份 `z5ii-tools/` 目录。
 当 `Z5II_FW` 和 `Z5II_UI_QEMU` 指向你的固件目录和 QEMU 可执行文件时，
 这些 Python 脚本也可以直接从本仓库的副本运行。
@@ -98,19 +98,19 @@ COPYING      GNU General Public License version 2
 待办事项，按优先级排列：
 
 1. **固件原生 CH+ 连拍** —— 开启 `primary-d980-native-burst-model=on`（补丁 `0083`）、
-   `event1508-front-slot-model=on`（补丁 `0084`）并使用补丁 `0086` 的工具生成的 SNOR_USER
-   镜像后，固件自己的 CAPSEQ 和 CAPTG 状态机会跑出前三枪，D980 写入器随之跟进，
-   **不需要任何事件注射**：固件在首帧之后 46 ms 写出第二个 front 模式 2→3，
-   CAPTG 状态 19 的握手（C58、C59、C5A、C5B、C5C、C5E）自行完成，随后是第三帧，
-   序列回到待机。仍未解决：仍有一个运行期字经 GDB 写入，`0xA03D2965C`
-   （`sub_4E66014` 的 capture-plan 状态；它的 change-list 项 `0x4002216` 能到
-   `0xA03D20ED4`，但固件只有走完整变更通知路径才会把它升到 17），资源 0x44 的其余字
-   仍是 `vr2270_010000.bi` 里的不透明数据流，而且固件在第三帧之后就结束序列。
-   五个释放设置和 TPJ 的 `p2c` 字已经不再需要 GDB：`snor_user_record.py` 把它们
-   写进 SNOR 设置存储（记录 0x10 的 block 2..7 / block 10），
-   `snor_user_param_fix.py` 把 `tpj` 资源 31 的 `+0x2C` 清零；`0xA03D20ED0` 实际不需要。
-   补丁 0086 的 `+0x3C` 值是声明的，不是恢复出的传感器时序。
-   `primary-d980-burst-model` 仍然只是一个 QEMU 节拍的诊断模型。
+   `event1508-front-slot-model=on`（补丁 `0084`）并使用 `snor_user_record.py`（补丁 `0087`）
+   生成的 SNOR_USER 镜像后，固件自己的 CAPSEQ 和 CAPTG 状态机会跑出前三枪，D980 写入器
+   随之跟进。探针 `z5ii-tools/chplus_probes/capmap125.py`（补丁 `0088`）在这条路径上
+   **不做任何运行期状态 poke**：五个释放设置来自 SNOR 记录 0x10，TPJ 的 `p2c` 字来自
+   `snor_user_param_fix.py`，`0xA03D2965C` 在固件自己的 change-flag 分发器
+   `sub_4E3710C(0x40E93A14, 0x1000)` 处理 `0x4002216` 项时自行变成 0x11（=17）
+   （探针只用 GDB 标记该 change-list 项及其 storage，从不写 `2965C`）。该次分发的 bit-96
+   边沿会把 ready 位 `0xA03D2942C` 清掉，探针调用固件自己的 ready 事件入口
+   `sub_4E5FCE4(0x60)` 再把它置回。随后按快门到达 `B184=14`、首帧、46 ms 后的第二个
+   front 模式 2→3、CAPTG 状态 19 的握手（C58、C59、C5A、C5B、C5C、C5E）、第三帧，序列
+   回到待机。仍未解决：资源 0x44 的其余字仍是 `vr2270_010000.bi` 里的不透明数据流，
+   而且固件在第三帧之后就结束序列。补丁 0086 的 `+0x3C` 值是声明的，不是恢复出的传感器
+   时序。`primary-d980-burst-model` 仍然只是一个 QEMU 节拍的诊断模型。
 2. **自然的单张静帧释放** —— 仅靠按键的释放能到达第一个 D980 帧，然后停在
    `0x205F4 == 0x10000`；JPEG 生成和 SD 回写目前需要通过 GDB 注射静帧作业事件
    `0x4110004`、`0x4110008` 和 `0x40D000D`。
@@ -254,7 +254,7 @@ git am /path/to/z5ii-qemu/patches/*.patch
 ninja -C build qemu-system-aarch64
 ```
 
-标签 `v10.2.4` 对应上游提交 `3e0bcba1ca7d`。87 个补丁的系列可以用上面的命令构建。
+标签 `v10.2.4` 对应上游提交 `3e0bcba1ca7d`。88 个补丁的系列可以用上面的命令构建。
 
 `--disable-pvg` 是为了在 SDK 里已没有 `PGTask_t` 的系统（macOS 27）上避开 QEMU 10.2.4 的
 Apple 图形设备；本机器不使用该设备。共享源码树需要 glib、pixman、libfdt（dtc）、
@@ -551,6 +551,7 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 | 0085 | Z5II 工具：用 Z5II_LIVEVIEW_PROPS 追加额外的 z9-capture-props |
 | 0086 | Z5II 工具：为 CAPTG 的 C5A 标志声明 vr 资源 0x44 的阶段时长 |
 | 0087 | Z5II 工具：SNOR 设置存储记录写入、TPJ p2c 解锁、声明式设置 |
+| 0088 | Z5II 工具：零 poke CH+ 回归探针（capmap125）与 open item 修正 |
 
 ## 致谢
 
