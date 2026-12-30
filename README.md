@@ -133,7 +133,7 @@ scripts also run from this repository's copy when `Z5II_FW` and
 
 Open items, in priority order:
 
-1. **Firmware-native CH+ continuous capture** — with
+1. **Firmware-native CH+ continuous capture** — three frames, not an open-ended burst: with
    `primary-d980-native-burst-model=on` (patch `0083`),
    `event1508-front-slot-model=on` (patch `0084`) and the SNOR_USER image
    from `snor_user_record.py` (patch `0087`), the firmware's own CAPSEQ and
@@ -151,11 +151,12 @@ Open items, in priority order:
    `sub_4E5FCE4(0x60)`. Pressing the shutter then reaches `B184=14`, the
    first frame, the second front mode 2→3 46 ms later, the CAPTG state 19
    handshake (C58, C59, C5A, C5B, C5C, C5E), the third frame and a return
-   to standby. Still open: resource 0x44's other words are still the opaque
-   stream from `vr2270_010000.bi`, and only three frames arrive before the
-   firmware ends the sequence. Patch 0086's `+0x3C` value is declared, not
-   recovered sensor timing. `primary-d980-burst-model` remains a QEMU-paced
-   diagnostic.
+   to standby. Still open: the sequence ends after three frames (the
+   firmware posts `0x80000000` to CAPSEQ through `sub_4DD48C0(5)`), so a
+   held shutter does not yet burst past three; resource 0x44's other words
+   are still the opaque stream from `vr2270_010000.bi`. Patch 0086's
+   `+0x3C` value is declared, not recovered sensor timing.
+   `primary-d980-burst-model` remains a QEMU-paced diagnostic.
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
    write-back currently require injecting the still job events `0x4110004`,
@@ -229,8 +230,10 @@ Detailed findings and limits:
   (record 0x10 is the settings block store; `sub_4EA10CC` rejects it unless
   record 0x57 is valid as well). These are diagnostic inputs, not recovered
   calibration or per-unit data.
-- **CH+ continuous release is still a diagnostic model, not a firmware-native
-  chain.** On the tested CH+ path the firmware keeps `engine150c` at mask
+- **The CH+ continuous-release timer consumer is still a diagnostic model, not
+  a firmware-native chain.** The firmware-native CH+ path runs three frames
+  (patches `0083`-`0088` open item 1), but the release-timer pacing below is
+  still QEMU-side. On the tested CH+ path the firmware keeps `engine150c` at mask
   `0x7f1f` and writes the release plan at `0xA03D20610` (CH+ 12-bit 71 ms,
   14-bit 89 ms). Release event `0x40D000C` state 2 reaches `sub_4EF72A8`
   through `sub_4E4F7FC`, `sub_4E03914/39E8` and `sub_4E016E0`, scheduling
