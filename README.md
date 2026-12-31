@@ -16,19 +16,19 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     88 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     89 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0088 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0089 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
 board/UI and synthetic-MCU transport fix, firmware-native CH+ re-arm, CAPTG
-C5A stage-time and SNOR settings-store record patches.
+C5A stage-time, SNOR settings-store record and D980 keepalive patches.
 The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
@@ -133,7 +133,8 @@ scripts also run from this repository's copy when `Z5II_FW` and
 
 Open items, in priority order:
 
-1. **Firmware-native CH+ continuous capture** — three frames, not an open-ended burst: with
+1. **Firmware-native CH+ continuous capture** — three frames natively,
+   five with the keepalive model, not yet an open-ended burst: with
    `primary-d980-native-burst-model=on` (patch `0083`),
    `event1508-front-slot-model=on` (patch `0084`) and the SNOR_USER image
    from `snor_user_record.py` (patch `0087`), the firmware's own CAPSEQ and
@@ -151,12 +152,33 @@ Open items, in priority order:
    `sub_4E5FCE4(0x60)`. Pressing the shutter then reaches `B184=14`, the
    first frame, the second front mode 2→3 46 ms later, the CAPTG state 19
    handshake (C58, C59, C5A, C5B, C5C, C5E), the third frame and a return
-   to standby. Still open: the sequence ends after three frames (the
-   firmware posts `0x80000000` to CAPSEQ through `sub_4DD48C0(5)`), so a
-   held shutter does not yet burst past three; resource 0x44's other words
-   are still the opaque stream from `vr2270_010000.bi`. Patch 0086's
-   `+0x3C` value is declared, not recovered sensor timing.
-   `primary-d980-burst-model` remains a QEMU-paced diagnostic.
+   to standby. **Why it stopped at three (patch `0089`):** after frame 3
+   the firmware finishes its own sequence — the CAPTG callback posts
+   `0x4190102`, `sub_4DCF1D8` turns that into a `0x2000` post to CAPSEQ,
+   CAPSEQ runs `12→13` and engine150c is stopped (`active` `0x7f1f`→0;
+   some runs take the abort ending through `sub_4DD48C0(5)` and
+   `0x80000000` instead, with the same three frames). About 5.6 s later
+   (after CAPSEQ state 8) the firmware writes two more channel 0 front
+   2→3 pairs, but with `engine150c` already stopped (`primary=0`), and
+   `primary-d980-native-burst-model` only armed while
+   `engine150c_active & 0x4000`, so it dropped them. Ruled out as the
+   cause: `PostReleaseBurst` (writing 10 to `0x1A07` still gives 3 frames),
+   the C5E handshake flag (injecting `0x4190301` after frame 3 gives no
+   fourth frame), SD card presence, and the timer ring `0xA04786C60` (the
+   image has no CPU-side reader of it). With the new opt-in
+   `primary-d980-keepalive-model=on` (patch `0089`, on top of the native
+   burst model) the `engine150c_active` gate is relaxed once
+   `primary_d980_frames > 0`, so those same firmware front 2→3 writes arm
+   and complete frames 4 and 5: `capmap150.py` reaches `RESULT frames 5`
+   with no firmware exception. Still open: this is a model-side
+   continuation — the firmware itself still ends each sequence after
+   three frames (`SEQ=8`, `SUB=0xD`, `TG=5`) rather than running a
+   held-shutter burst on the 71/89 ms plan grid, and frames 4–5 are not
+   driven by a restarted `engine150c` (observed `active` 0 or 6, never
+   `0x7f1f`); resource 0x44's other words are still the opaque stream from
+   `vr2270_010000.bi`. Patch 0086's `+0x3C` value is declared, not
+   recovered sensor timing. `primary-d980-burst-model` remains a
+   QEMU-paced diagnostic.
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
    write-back currently require injecting the still job events `0x4110004`,
@@ -232,7 +254,9 @@ Detailed findings and limits:
   calibration or per-unit data.
 - **The CH+ continuous-release timer consumer is still a diagnostic model, not
   a firmware-native chain.** The firmware-native CH+ path runs three frames
-  (patches `0083`-`0088` open item 1), but the release-timer pacing below is
+  by itself, and five with the `0089` keepalive model (open item 1), but
+  frames 4–5 there come from the firmware's post-sequence front writes about
+  5.6 s after frame 3, not from this timer. The release-timer pacing below is
   still QEMU-side. On the tested CH+ path the firmware keeps `engine150c` at mask
   `0x7f1f` and writes the release plan at `0xA03D20610` (CH+ 12-bit 71 ms,
   14-bit 89 ms). Release event `0x40D000C` state 2 reaches `sub_4EF72A8`
@@ -244,9 +268,17 @@ Detailed findings and limits:
   the firmware's own release timer consumer does not yet emit the next D980
   request: the release evaluator stalls with `0xA03D205F4 == 0x10000`,
   release state and flags at `0xA03D29640/2964C/29694/29698` and status bits
-  0/67 remain blocked, and the timer Ring `0xA04786C60` / `LENSCMDS` event
-  consumer was not observed to post the next board event. This remains a
-  QEMU-side diagnostic pacing model, not a firmware-native release chain.
+  0/67 remain blocked. The timer Ring `0xA04786C60` is not the missing
+  consumer: it is plain DRAM with no MMIO/IRQ behind it, and the image
+  never reads it back after init (dynamic watch over boot, key press and the
+  three frames: 2621 accesses, all stores — the init in `sub_4F296B4` and the
+  `sub_4F2ADE0` counters at `0xA04786C80/C84`; static scan: only the wrapper
+  functions `sub_4F297B0/4F29710/4F29614/4F29760` reference it, three of
+  which have no callers). Injecting the release-timer event `0x40D000C`
+  state 2 (`sub_4E3129C` with a fresh timestamp) after the third frame does
+  not produce a fourth frame either (`capmap146`: `RESULT frames 3`). This
+  remains a QEMU-side diagnostic pacing model, not a firmware-native release
+  chain.
 - **Firmware-native CH+ second frame (patch `0083`).** Traced with hardware
   watchpoints on the CAPSEQ state (`0xA03D158EC`; sub-states 10–19 land at
   `0xA03D158F0`) and the CAPTG state (`0xA03D148B4`): the first shot runs
@@ -262,6 +294,19 @@ Detailed findings and limits:
   the previous slot's acknowledgement is a model assumption, because the
   image never W1Cs group1 bit 26. The probes that produced these numbers are
   in `z5ii-tools/chplus_probes/` as run on the build host.
+- **CH+ frames 4 and 5 after the engine stop (patch `0089`).** The three-frame
+  stop is the firmware ending its own sequence, not a frame limit in the D980
+  model. With the opt-in `primary-d980-keepalive-model=on` (requires
+  `primary-d980-single-frame-model`; combine with
+  `primary-d980-native-burst-model=on`), once `primary_d980_frames > 0` the
+  `engine150c_active & 0x4000` checks in `primary_d980_receive`,
+  `primary_d980_single_tick` and `primary_d980_single_mode` are relaxed and an
+  armed single counts as source-ready, so front 2→3 writes issued while
+  `engine150c` is stopped still arm and complete D980 frames. Off by default;
+  before the first frame nothing changes. Probes `capmap149.py` and
+  `capmap150.py` are in `z5ii-tools/chplus_probes/` (`capmap150.py` gave
+  `RESULT frames 5 2965C 17 20ED4 1 2942C 0`, 5 DMAs in the D980 log with
+  `frames=4`/`frames=5` at `primary=0`, 0 `exception` lines in serial).
 - **CAPTG handshake stage chain (patch `0084`).** The firmware's event1508
   worker is a single object (`0xA0280D8C8`, also reached through the pointer
   slot `0xA030548F8`) whose state is the `0x15080000` register file. For the
@@ -635,7 +680,8 @@ the unreliable idle-breakpoint race.
   `primary-d980-burst-model` CH+ diagnostic pacing model. The model reads the
   firmware release-plan fields `0xA03D20628/0xA03D2062C` and produces 31/34
   frames at exact 71/89 ms virtual `due_ns` grids; the firmware-native
-  `engine150c 0x7f1f` chain and timer-ring consumer remain unresolved.
+  `engine150c 0x7f1f` chain remains unresolved (the timer ring
+  `0xA04786C60` is not a hardware queue — see the diagnostics above).
 - Patch `0080` adds `-machine sd-card=<path>` for SD Slot 1 (`F_SDH30` at
   `0x17820000`, `EXS +0x000C` bit 0 active-low CD, NoC Group 12 DRAM tiling)
   backed by QEMU `TYPE_SD_CARD` (`SDBus`) with SDHCI 3.0 PIO/SDMA/32-bit
@@ -676,6 +722,10 @@ the unreliable idle-breakpoint race.
   unblock: `vr` resource 0x44 `+0x3C` (SNOR `0x98043c`) becomes 7100, the
   CAPTG C5A stage time. The resulting `snor_user.bin` differs from the
   previous one in those 4 bytes.
+- Patch `0089` adds the opt-in `primary-d980-keepalive-model` (default off)
+  described under diagnostics above, plus probes `capmap144.py` (ring
+  read/write watch), `capmap146.py` (timer event injection after frame 3),
+  `capmap149.py` and `capmap150.py` in `z5ii-tools/chplus_probes/`.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -710,6 +760,7 @@ the unreliable idle-breakpoint race.
 | 0086 | Z5II tools: declare the vr resource 0x44 stage time for the CAPTG C5A flag |
 | 0087 | Z5II tools: SNOR setting-store record writer, TPJ p2c unblock, declarative settings |
 | 0088 | Z5II tools: zero-poke CH+ regression probe (capmap125) and open item correction |
+| 0089 | Z5II: keep the native D980 burst armed after the engine stops (opt-in) |
 
 ## Acknowledgements
 

@@ -12,16 +12,17 @@ Z5II 的 RTOS 跑在三个 Cortex-A53 核上，Linux 跑在第四个核上，真
 本仓库不包含任何相机固件或来自相机的数据。
 
 ```
-patches/     88 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
+patches/     89 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
 z5ii-tools/  本 README 用到的脚本，随补丁一同加入
 SHA256SUMS   机器点亮所依据的固件文件的哈希
 COPYING      GNU General Public License version 2
 ```
 
-补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0088 是 Z5II 的
+补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0089 是 Z5II 的
 点亮、显示、交接、实时取景状态、工具、SNOR 回写、实时取景/保存、真实 MCU 按键、RTOS CPU3 交接、
 关机、SD 握手、回放 YUV 绘制、静帧捕获 front 请求、CH+ 诊断节拍、SD 插槽 1 存储、
-板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录等补丁。
+板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录与
+D980 keepalive 等补丁。
 下面的命令在打好补丁的 QEMU 源码树里运行，那里有同一份 `z5ii-tools/` 目录。
 当 `Z5II_FW` 和 `Z5II_UI_QEMU` 指向你的固件目录和 QEMU 可执行文件时，
 这些 Python 脚本也可以直接从本仓库的副本运行。
@@ -97,7 +98,8 @@ COPYING      GNU General Public License version 2
 
 待办事项，按优先级排列：
 
-1. **固件原生 CH+ 连拍** —— 三帧，而不是无上限连拍：开启 `primary-d980-native-burst-model=on`（补丁 `0083`）、
+1. **固件原生 CH+ 连拍** —— 原生三帧、加 keepalive 模型可到五帧，但还不是无上限连拍：
+   开启 `primary-d980-native-burst-model=on`（补丁 `0083`）、
    `event1508-front-slot-model=on`（补丁 `0084`）并使用 `snor_user_record.py`（补丁 `0087`）
    生成的 SNOR_USER 镜像后，固件自己的 CAPSEQ 和 CAPTG 状态机会跑出前三枪，D980 写入器
    随之跟进。探针 `z5ii-tools/chplus_probes/capmap125.py`（补丁 `0088`）在这条路径上
@@ -108,10 +110,24 @@ COPYING      GNU General Public License version 2
    边沿会把 ready 位 `0xA03D2942C` 清掉，探针调用固件自己的 ready 事件入口
    `sub_4E5FCE4(0x60)` 再把它置回。随后按快门到达 `B184=14`、首帧、46 ms 后的第二个
    front 模式 2→3、CAPTG 状态 19 的握手（C58、C59、C5A、C5B、C5C、C5E）、第三帧，序列
-   回到待机。仍未解决：序列在三帧后结束（固件经 `sub_4DD48C0(5)` 给 CAPSEQ 发 `0x80000000`），
-   所以按住快门还不会超过三帧持续连拍；资源 0x44 的其余字仍是 `vr2270_010000.bi` 里的
-   不透明数据流。补丁 0086 的 `+0x3C` 值是声明的，不是恢复出的传感器时序。
-   `primary-d980-burst-model` 仍然只是一个 QEMU 节拍的诊断模型。
+   回到待机。**为什么停在三帧（补丁 `0089`）**：第三帧之后固件结束它自己的序列——CAPTG
+   回调发出 `0x4190102`，`sub_4DCF1D8` 把它转成发给 CAPSEQ 的 `0x2000`，CAPSEQ 走
+   `12→13`，engine150c 被停掉（`active` 从 `0x7f1f` 变 0；部分运行改走 `sub_4DD48C0(5)`
+   发 `0x80000000` 的 abort 收尾，帧数同样是 3）。约 5.6 s 之后（CAPSEQ state 8 之后）
+   固件又写了两组通道 0 的 front 2→3，但此时 `engine150c` 已经停下（`primary=0`），
+   而 `primary-d980-native-burst-model` 只在 `engine150c_active & 0x4000` 时武装，
+   于是把这些写入丢掉了。已排除的原因：`PostReleaseBurst`（把 `0x1A07` 改成 10 仍是
+   3 帧）、C5E 握手标志（第 3 帧后注射 `0x4190301` 也没有第 4 帧）、SD 卡是否插入，
+   以及定时器环 `0xA04786C60`（镜像里没有 CPU 侧读取它的地方）。开启新的可选属性
+   `primary-d980-keepalive-model=on`（补丁 `0089`，叠加在 native burst 模型上）后，
+   一旦 `primary_d980_frames > 0` 就放宽 `engine150c_active` 这个门控，于是同样的固件
+   front 2→3 写入会武装并完成第 4、第 5 帧：`capmap150.py` 跑到 `RESULT frames 5`，
+   且没有固件异常。仍未解决：这只是模型侧的接续——固件自己仍然在每轮三帧后收尾
+   （`SEQ=8`、`SUB=0xD`、`TG=5`），而不是按 71/89 ms 计划间隔做按住快门的连拍，第 4–5 帧
+   也不是由重新启动的 `engine150c` 驱动的（观测到 `active` 为 0 或 6，不再是 `0x7f1f`）；
+   资源 0x44 的其余字仍是 `vr2270_010000.bi` 里的不透明数据流。补丁 0086 的 `+0x3C` 值是
+   声明的，不是恢复出的传感器时序。`primary-d980-burst-model` 仍然只是一个 QEMU 节拍的
+   诊断模型。
 2. **自然的单张静帧释放** —— 仅靠按键的释放能到达第一个 D980 帧，然后停在
    `0x205F4 == 0x10000`；JPEG 生成和 SD 回写目前需要通过 GDB 注射静帧作业事件
    `0x4110004`、`0x4110008` 和 `0x40D000D`。
@@ -167,7 +183,8 @@ COPYING      GNU General Public License version 2
   加载器接受这个镜像（记录 0x10 是设置块存储；`sub_4EA10CC` 还要求记录 0x57 也
   有效，否则整条设置记录都被拒绝）。这些都是诊断用输入，不是恢复出的校准或单机数据。
 - **CH+ 连拍释放定时器的消费者仍是诊断模型，不是固件原生的链路。**
-  固件原生的 CH+ 路径已经能跑到三帧（补丁 `0083`-`0088`，见待办 1），但下面这条释放
+  固件原生的 CH+ 路径自己已能跑到三帧，加上 `0089` 的 keepalive 模型能到五帧（见待办 1），
+  但那里的第 4–5 帧来自第 3 帧后约 5.6 s 的固件收尾 front 写入，而不是这个定时器。下面这条释放
   定时器节拍仍然是 QEMU 侧的。在测试的 CH+ 路径上，固件让
   `engine150c` 保持在掩码 `0x7f1f`，并在 `0xA03D20610` 写入释放计划（CH+ 12 位 71 ms，
   14 位 89 ms）。释放事件 `0x40D000C` 状态 2 经 `sub_4E4F7FC`、`sub_4E03914/39E8` 和
@@ -176,8 +193,13 @@ COPYING      GNU General Public License version 2
   `primary-d980-burst-model` 诊断，它按精确的虚拟 `due_ns` 网格给 D980 请求/完成定节拍
   （71 ms：31 帧；89 ms：34 帧），但固件自己的释放定时器消费者还不会发出下一个 D980
   请求：释放评估器停在 `0xA03D205F4 == 0x10000`，`0xA03D29640/2964C/29694/29698` 处的
-  释放状态和标志以及状态位 0/67 仍被阻塞，也没有观察到定时器环 `0xA04786C60` /
-  `LENSCMDS` 事件消费者发出下一个板级事件。这仍然是一个 QEMU 侧的诊断节拍模型，
+  释放状态和标志以及状态位 0/67 仍被阻塞。定时器环 `0xA04786C60` 并不是缺失的
+  消费者：它只是普通 DRAM，背后没有 MMIO/IRQ，而且镜像在初始化后从不回读它
+  （从 boot、按键到三帧全过程的动态监视：2621 次访问全是写——`sub_4F296B4` 的初始化
+  以及 `0xA04786C80/C84` 处的 `sub_4F2ADE0` 计数器；静态扫描：只有封装函数
+  `sub_4F297B0/4F29710/4F29614/4F29760` 引用它，其中三个没有调用者）。在第三帧之后
+  注入释放定时器事件 `0x40D000C` 状态 2（带新时间戳的 `sub_4E3129C`）同样不会产生
+  第四帧（`capmap146`：`RESULT frames 3`）。这仍然是一个 QEMU 侧的诊断节拍模型，
   不是固件原生的释放链路。
 - **固件原生的 CH+ 第二帧（补丁 `0083`）。** 用硬件 watchpoint 跟踪 CAPSEQ 状态
   （`0xA03D158EC`；子状态 10–19 落在 `0xA03D158F0`）和 CAPTG 状态（`0xA03D148B4`）：
@@ -191,6 +213,16 @@ COPYING      GNU General Public License version 2
   （任何注射之前 2 个），模型关闭时 1 个。把一次触发当作对上一槽位的确认是一个模型假设，
   因为这个镜像从不对 group1 的 bit 26 做 W1C。产生这些数字的探针在
   `z5ii-tools/chplus_probes/`，是构建主机上实际运行的那份。
+- **引擎停止之后的 CH+ 第 4、5 帧（补丁 `0089`）。** 停在 3 帧是固件结束自己的序列，
+  不是 D980 模型里的帧数上限。开启可选的 `primary-d980-keepalive-model=on`（需要
+  `primary-d980-single-frame-model`，并与 `primary-d980-native-burst-model=on` 一起用）后，
+  只要 `primary_d980_frames > 0`，`primary_d980_receive`、`primary_d980_single_tick` 和
+  `primary_d980_single_mode` 里的 `engine150c_active & 0x4000` 检查就会放宽，已武装的单帧
+  也被视为 source-ready，因此在 `engine150c` 停止期间发出的 front 2→3 写入仍能武装并完成
+  D980 帧。它默认关闭，首帧之前行为完全不变。探针 `capmap149.py` 和 `capmap150.py` 在
+  `z5ii-tools/chplus_probes/`（`capmap150.py` 得到
+  `RESULT frames 5 2965C 17 20ED4 1 2942C 0`，D980 日志有 5 次 DMA，其中 `frames=4`/`frames=5`
+  时 `primary=0`，串口日志里 `exception` 为 0 行）。
 - **CAPTG 握手的阶段链（补丁 `0084`）。** 固件的 event1508 工作者是单一对象
   （`0xA0280D8C8`，也可通过指针槽 `0xA030548F8` 到达），它的 state 就是 `0x15080000`
   寄存器组。为完成 CAPTG 19 的握手，它在 `0x15080044` 里使能槽 9（bit `0x200`），
@@ -492,7 +524,8 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
   为 1920x1080 接受 Z5II 120 视频作业的备用内部平面基址 `0xe000e100`，并加入可选启用的
   `primary-d980-burst-model` CH+ 诊断节拍模型。该模型读取固件的释放计划字段
   `0xA03D20628/0xA03D2062C`，在精确的 71/89 ms 虚拟 `due_ns` 网格上产出 31/34 帧；
-  固件原生的 `engine150c 0x7f1f` 链路和定时器环消费者仍未解决。
+  固件原生的 `engine150c 0x7f1f` 链路仍未解决（定时器环 `0xA04786C60`
+  并不是硬件队列，见上面的诊断段）。
 - 补丁 `0080` 为 SD 插槽 1（`0x17820000` 处的 `F_SDH30`、`EXS +0x000C` bit 0 低有效 CD、
   NoC Group 12 DRAM 平铺）加入 `-machine sd-card=<path>`，后端是 QEMU 的 `TYPE_SD_CARD`
   （`SDBus`），支持 SDHCI 3.0 PIO/SDMA/32 位 ADMA2 传输、Z5II 的 `ACMD51` 空 FIFO 容忍
@@ -522,6 +555,9 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 - 补丁 `0086` 给 `snor_user_param_fix.py` 增加第四项声明式解锁：`vr` 资源 0x44 的
   `+0x3C`（SNOR `0x98043c`）变为 7100，即 CAPTG 的 C5A 阶段时长。生成的 `snor_user.bin`
   与之前的镜像只差这 4 个字节。
+- 补丁 `0089` 加入上面诊断段所述的可选 `primary-d980-keepalive-model`（默认关闭），
+  以及 `z5ii-tools/chplus_probes/` 下的探针 `capmap144.py`（ring 读写监视）、
+  `capmap146.py`（第 3 帧后的定时器事件注入）、`capmap149.py` 和 `capmap150.py`。
 - 提交信息里带着每个建模行为背后的固件地址。任何硬件可能提出异议的断言在源码里都标有
   `DECLARED`。
 
@@ -555,6 +591,7 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 | 0086 | Z5II 工具：为 CAPTG 的 C5A 标志声明 vr 资源 0x44 的阶段时长 |
 | 0087 | Z5II 工具：SNOR 设置存储记录写入、TPJ p2c 解锁、声明式设置 |
 | 0088 | Z5II 工具：零 poke CH+ 回归探针（capmap125）与 open item 修正 |
+| 0089 | Z5II：引擎停止后保持原生 D980 连拍武装（可选启用） |
 
 ## 致谢
 
