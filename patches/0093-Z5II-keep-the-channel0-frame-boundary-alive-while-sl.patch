@@ -1,0 +1,59 @@
+From d699173422d88a4cad7ebff19d54d60d1af7d77f Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150651+emf37@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 04:34:46 +0800
+Subject: [PATCH] Z5II: keep the channel0 frame boundary alive while slot 9
+ waits for C58
+
+With a real SNOR-derived image the D980 finite input owns channel 0
+while capture runs, so event_timing_expire stops raising its pending
+bit.  CAPTG state 0x13 waits for C58, which only the channel-0
+callback's event 0x2010005 sets; if the last D980 frame boundary lands
+just before the guest enters state 0x13, patch 0091's slot-9 hold never
+sees C58 and times out after two frames (SEQ=5, SUB=0x13, C58=0).
+
+While the front-slot model is holding for C58 in CAPTG state 0x13,
+raise the channel-0 pending bit every 33 ms if it is clear (bounded by
+the existing 5000-poll guard).  This is the sensor frame boundary that
+the capture path would otherwise continue to deliver.
+
+Verified on the build host after rebuilding:
+- snor_b12full_r44 image: 5/5 valid runs reached 5 frames OK (one run
+  needed one nudge and completed 1 ms later);
+- real SNOR + synthetic record 0x10: 2/2 reached 4 frames OK, both with
+  one nudge;
+- synthetic capmap151 3/3 and synthetic+real-resource capmap180 3/3
+  reached 5 frames OK with no nudge.
+---
+ hw/arm/nikon-z63-z9lab.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index b2005f9..91b380b 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -6983,6 +6983,22 @@ static void event1508_front_slot_tick(void *opaque)
+         cpu_physical_memory_read(0xA03D14C58, &c58, 1);
+         cpu_physical_memory_read(0xA03D148B4, &tg_state, 4);
+         if (!(c58 & 1)) {
++            /* The D980 finite input owns channel 0 while capture runs, so
++             * event_timing_expire normally stops raising its pending bit.
++             * CAPTG state 0x13 waits for C58, set only by the channel-0
++             * callback's event 0x2010005: keep a 33 ms frame boundary alive
++             * while slot 9 is held, or a D980 boundary that landed just
++             * before state 0x13 leaves the handshake deadlocked. */
++            if (tg_state == 0x13 && !(s->event1508_front_slot_defers % 33) &&
++                !(s->event_pending_1508 & 1)) {
++                s->event_pending_1508 |= 1;
++                s->event_channel_inputs++;
++                event_channel_update_irq(s);
++                fprintf(stderr, "Z9_1508_FRONT_SLOT nudge ns=%" PRId64
++                        " defers=%u: channel0 frame while C58 waits\n",
++                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
++                        s->event1508_front_slot_defers);
++            }
+             s->event1508_front_slot_defers++;
+             timer_mod(s->event1508_front_slot_timer,
+                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+-- 
+2.53.0
+

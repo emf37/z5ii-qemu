@@ -16,14 +16,14 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     92 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     93 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0092 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0093 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
@@ -362,7 +362,8 @@ Detailed findings and limits:
   `0x4190301` run before the handshake state is ready and the chain stops
   after two frames (SEQ=5, SUB=0x13). Patch `0091` holds the completion while
   C58 is still clear (C58 is raised right after CAPTG enters state 19),
-  polling every millisecond (bounded at 5000 polls).
+  polling every millisecond (bounded at 5000 polls). Patch `0093` keeps the
+  channel-0 frame boundary alive while that hold waits for C58.
 - **RawAdBits and release-settings diagnostics.** `RawAdBits` is DSID 0x0508
   at `0xA03E9D010` (1 = 14-bit, 0 = 12-bit); the release interval table is
   at `0xA02B7CC90` (CH+ 12-bit column offset +8, 14-bit +12). In the current
@@ -773,6 +774,17 @@ the unreliable idle-breakpoint race.
   (`480x720 -> 1024x682`, `vstep=1441`, `hstep=-1440`) that a real factory
   SNOR dump makes the firmware issue at boot; the original unit-step
   `960x1280 -> 1280x960` portrait case still matches.
+- Patch `0093` closes a deadlock left by `0091` when the D980 finite input
+  owns channel 0: `event_timing_expire` stops raising the channel-0 pending
+  bit during capture, and if the last D980 frame boundary lands just before
+  CAPTG enters state 0x13, the channel-0 callback's event `0x2010005` never
+  runs again, so C58 stays clear and the slot-9 hold times out at two frames
+  (SEQ=5, SUB=0x13). While the hold is active in CAPTG state 0x13, `0093`
+  raises the channel-0 pending bit every 33 ms if it is clear (still bounded
+  by the 5000-poll limit; `Z9_1508_FRONT_SLOT nudge`). With a full real
+  bank12 + real resource 0x44 image 5/5 runs reach 5 frames; full real SNOR
+  + synthetic record 0x10 2/2 reach 4 frames; synthetic `capmap151` and
+  synthetic + real-resource regressions still reach 5 frames with no nudge.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -811,6 +823,7 @@ the unreliable idle-breakpoint race.
 | 0090 | Z5II: keep the native D980 burst armed after the engine stops (opt-in) |
 | 0091 | Z5II: hold the event1508 front-slot completion until the CAPTG handshake state |
 | 0092 | Z5II: support scaled rotated GFX op2 layer commits |
+| 0093 | Z5II: keep the channel0 frame boundary alive while slot 9 waits for C58 |
 
 ## Acknowledgements
 
