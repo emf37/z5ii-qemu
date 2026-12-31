@@ -1,0 +1,112 @@
+From e86cf7135b17b7acd355b07f7f51d12c7430f8de Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150651+emf37@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 21:15:54 +0800
+Subject: [PATCH] Z5II: hold the event1508 front-slot completion until the
+ CAPTG handshake state
+
+The opt-in event1508 front-slot model (patch 0084) completes a mode-3 slot
+one event timing period after the write.  The CAPTG 0x4000 handler that
+writes mode 3 then stops/configures the engines takes almost that whole
+period before it enters CAPTG state 19 (0xA03D148B4), calls sub_4DEA5A4
+(arm 0), and lets sub_4DDD250(0x2010005) raise C58 (0xA03D14C58).  When the
+slot completion lands before C58 exists, the slot callback sub_4DF203C
+runs 0x4190301 before the handshake state is ready: C5E is set alone and
+CH+ stops after two frames at CAPSEQ SEQ=5, SUB=0x13 with C58..C5C still 0
+(capmap151, about one run in ten; capmap151 iter3/iter4).
+
+Hold the completion in event1508_front_slot_tick while the guest C58 flag at
+0xA03D14C58 is still clear, re-arming the timer every millisecond (bounded
+at 5000 polls; Z9_1508_FRONT_SLOT hold is logged on the first and every
+100th poll).  C58 is raised right after CAPTG enters state 19 through
+sub_4DEA5A4 and sub_4DDD250; later mode-3 arms find C58 already set and
+complete unchanged.  The scheduled bit and pending semantics are otherwise
+unchanged, and the hold state is cleared on a new arm or a mode-0 disarm.
+
+Verified on the build host: with a stress-only 5 ms front-slot timer all
+four runs held every arm and reached 5 D980 frames (capmap151 4/4 OK, 0
+exception lines); with the normal 33.3 ms period 12/12 capmap151 runs were
+OK with SEQ=8 SUB=d TG=5 and no exception lines (D980 logs show 5 DMAs).
+Adds capmap151.py to z5ii-tools/chplus_probes/.
+---
+ hw/arm/nikon-z63-z9lab.c | 43 ++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index ef91eb2..b2005f9 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -1008,6 +1008,7 @@ struct NikonZ9State {
+     QEMUTimer *event1508_front_slot_timer;
+     uint32_t event1508_front_slot_scheduled;
+     uint64_t event1508_front_slot_requests, event1508_front_slot_completions;
++    uint32_t event1508_front_slot_defers;
+     bool event_timing_active;
+     bool event1508_stop_model;
+     uint64_t event_stop_notifications;
+@@ -6961,8 +6962,42 @@ static void event1508_front_slot_tick(void *opaque)
+ {
+     NikonZ9State *s = opaque;
+     uint32_t bits = s->event1508_front_slot_scheduled;
++    if (!bits || !s->event1508_front_slot_model) {
++        s->event1508_front_slot_scheduled = 0;
++        s->event1508_front_slot_defers = 0;
++        return;
++    }
++    /* The CAPTG 0x4000 handler that writes mode 3 then stops/configures the
++     * engines takes almost a full timing period before it enters CAPTG state
++     * 19 and arms the handshake (sub_4DEA5A4) with its C58 source flag
++     * (sub_4DDD250).  A timer that fires earlier lets the slot callback's
++     * 0x4190301 event run on the event1508 worker while CAPTG is not yet in
++     * state 19 (or before C58 exists): the handshake is not ready and the
++     * chain stops at SEQ=5, SUB=0x13 with two frames (capmap151 iter3/4).
++     * Hold only until the guest C58 flag is set (it follows CAPTG entering
++     * state 19); later arms complete unchanged.  Poll every millisecond,
++     * bounded so an unrelated arm still completes. */
++    if (s->event1508_front_slot_defers < 5000) {
++        uint8_t c58 = 0;
++        uint32_t tg_state = 0;
++        cpu_physical_memory_read(0xA03D14C58, &c58, 1);
++        cpu_physical_memory_read(0xA03D148B4, &tg_state, 4);
++        if (!(c58 & 1)) {
++            s->event1508_front_slot_defers++;
++            timer_mod(s->event1508_front_slot_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
++            if (s->event1508_front_slot_defers == 1 ||
++                (s->event1508_front_slot_defers % 100) == 0) {
++                fprintf(stderr, "Z9_1508_FRONT_SLOT hold ns=%" PRId64
++                        " slots=%x deferrals=%u c58=%x tg=%u: waiting for C58\n",
++                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), bits,
++                        s->event1508_front_slot_defers, c58, tg_state);
++            }
++            return;
++        }
++    }
+     s->event1508_front_slot_scheduled = 0;
+-    if (!bits || !s->event1508_front_slot_model) { return; }
++    s->event1508_front_slot_defers = 0;
+     s->event_pending_1508 |= bits;
+     s->event1508_front_slot_completions += ctpop32(bits);
+     fprintf(stderr, "Z9_1508_FRONT_SLOT complete ns=%" PRId64 " slots=%x pending=%x mask=%x\n",
+@@ -6988,6 +7023,7 @@ static void event1508_front_slot_mode(NikonZ9State *s, unsigned channel,
+         }
+         if (!(s->event1508_front_slot_scheduled & bit)) {
+             s->event1508_front_slot_requests++;
++            s->event1508_front_slot_defers = 0;
+         }
+         s->event1508_front_slot_scheduled |= bit;
+         timer_mod(s->event1508_front_slot_timer,
+@@ -6996,7 +7032,10 @@ static void event1508_front_slot_mode(NikonZ9State *s, unsigned channel,
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), channel, channel - 2);
+     } else if (value == 0 && (s->event1508_front_slot_scheduled & bit)) {
+         s->event1508_front_slot_scheduled &= ~bit;
+-        if (!s->event1508_front_slot_scheduled) { timer_del(s->event1508_front_slot_timer); }
++        if (!s->event1508_front_slot_scheduled) {
++            s->event1508_front_slot_defers = 0;
++            timer_del(s->event1508_front_slot_timer);
++        }
+     }
+ }
+ 
+-- 
+2.53.0
+

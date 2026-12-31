@@ -16,14 +16,14 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     90 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     91 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0090 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0091 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
@@ -338,10 +338,15 @@ Detailed findings and limits:
   then armed for 71000 us, C5A is raised, SIG `0x400`/`0x2000` follow (C5B,
   C5C), and with `0083` and `0084` on the run reaches 3 D980 frames with no
   event injection (CAPTG `19→22`, CAPSEQ `5→6→7→8→10→11→12→13`, back to
-  standby within about 10 s). C59's timer (500 us) and the ticks work. The
-  ordering between the slot-9 completion and the zero-length `arm 0` step
-  (`sub_4DEA5A4`) is a race: in one run out of nine the completion landed
-  first and the chain stopped after C5E.
+  standby within about 10 s). C59's timer (500 us) and the ticks work. Patch
+  `0091` aligns the slot-9 completion with the firmware handshake state: the
+  CAPTG `0x4000` handler takes nearly a timing period before it enters state
+  19 (`0xA03D148B4`) and sets C58 (`0xA03D14C58`) through `sub_4DEA5A4` and
+  `sub_4DDD250`; a completion before C58 exists lets the slot callback's
+  `0x4190301` run before the handshake state is ready and the chain stops
+  after two frames (SEQ=5, SUB=0x13). Patch `0091` holds the completion while
+  C58 is still clear (C58 is raised right after CAPTG enters state 19),
+  polling every millisecond (bounded at 5000 polls).
 - **RawAdBits and release-settings diagnostics.** `RawAdBits` is DSID 0x0508
   at `0xA03E9D010` (1 = 14-bit, 0 = 12-bit); the release interval table is
   at `0xA02B7CC90` (CH+ 12-bit column offset +8, 14-bit +12). In the current
@@ -737,6 +742,14 @@ the unreliable idle-breakpoint race.
   described under diagnostics above, plus probes `capmap144.py` (ring
   read/write watch), `capmap146.py` (timer event injection after frame 3),
   `capmap149.py` and `capmap150.py` in `z5ii-tools/chplus_probes/`.
+- Patch `0091` extends the opt-in `event1508-front-slot-model` (`0084`): the
+  one-shot completion is held while the guest C58 flag (`0xA03D14C58`) is
+  still clear (C58 is raised right after CAPTG enters state 19), polling
+  every millisecond (bounded at 5000 polls, `Z9_1508_FRONT_SLOT hold` logged
+  on the first and every 100th poll). This removes the slot-9 completion vs
+  firmware setup race that stopped CH+ at two frames (SEQ=5, SUB=0x13) in
+  about one run in ten. Adds the repeated zero-poke regression probe
+  `capmap151.py` in `z5ii-tools/chplus_probes/`.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -773,6 +786,7 @@ the unreliable idle-breakpoint race.
 | 0088 | Z5II tools: zero-poke CH+ regression probe (capmap125) and open item correction |
 | 0089 | Z5II: split I2C bank 3 0x38 eye sensor and accept 0x8A touch reset |
 | 0090 | Z5II: keep the native D980 burst armed after the engine stops (opt-in) |
+| 0091 | Z5II: hold the event1508 front-slot completion until the CAPTG handshake state |
 
 ## Acknowledgements
 
