@@ -16,14 +16,14 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     94 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     95 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0094 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0095 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
@@ -138,8 +138,11 @@ scripts also run from this repository's copy when `Z5II_FW` and
 
 Open items, in priority order:
 
-1. **Firmware-native CH+ continuous capture** — three frames natively,
-   five with the keepalive model, not yet an open-ended burst: with
+1. **Firmware-native CH+ continuous capture** — the active sequence still
+   ends after three frames, but patches `0094`/`0095` let its cleanup front
+   writes complete frames 4–5, so the synthetic baseline reaches five frames
+   without keepalive (keepalive still works); it is not yet an open-ended
+   held-shutter burst: with
    `primary-d980-native-burst-model=on` (patch `0083`),
    `event1508-front-slot-model=on` (patch `0084`) and the SNOR_USER image
    from `snor_user_record.py` (patch `0087`), the firmware's own CAPSEQ and
@@ -162,30 +165,36 @@ Open items, in priority order:
    `0x4190102`, `sub_4DCF1D8` turns that into a `0x2000` post to CAPSEQ,
    CAPSEQ runs `12→13` and engine150c is stopped (`active` `0x7f1f`→0;
    some runs take the abort ending through `sub_4DD48C0(5)` and
-   `0x80000000` instead, with the same three frames). About 5.6 s later
-   (after CAPSEQ state 8) the firmware writes two more channel 0 front
-   2→3 pairs, but with `engine150c` already stopped (`primary=0`), and
-   `primary-d980-native-burst-model` only armed while
-   `engine150c_active & 0x4000`, so it dropped them. Ruled out as the
-   cause: `PostReleaseBurst` (writing 10 to `0x1A07` still gives 3 frames),
-   the C5E handshake flag (injecting `0x4190301` after frame 3 gives no
-   fourth frame), SD card presence, and the timer ring `0xA04786C60` (the
-   image has no CPU-side reader of it). With the new opt-in
-   `primary-d980-keepalive-model=on` (patch `0090`, on top of the native
-   burst model) the `engine150c_active` gate is relaxed once
-   `primary_d980_frames > 0`, so those same firmware front 2→3 writes arm
-   and complete frames 4 and 5: `capmap150.py` reaches `RESULT frames 5`
-   with no firmware exception. Still open: this is a model-side
-   continuation — the firmware itself still ends each sequence after
-   three frames (`SEQ=8`, `SUB=0xD`, `TG=5`) rather than running a
-   held-shutter burst on the 71/89 ms plan grid, and frames 4–5 are not
-   driven by a restarted `engine150c` (observed `active` 0 or 6, never
-   `0x7f1f`); resource 0x44's other words live in SNOR bank 0x13 factory
-   data, which the synthetic SNOR fills with the VR/IBIS-unit firmware
-   container `vr2270_010000.bi` (`NikonBVR` records); the loader only copies
-   raw bytes and has no decoder, so the real timing table is not recoverable
+   `0x80000000` instead, with the same three frames). About 5.6 s later (after CAPSEQ state 8) the firmware writes two more
+   channel 0 front 2→3 pairs; on the synthetic image timing logs place the
+   engine-stop path's clear of unit `0x4000` at about 38.68 s and these two
+   pairs at about 38.86 s and 38.90 s (176–217 ms later), so the old
+   `engine150c_active & 0x4000` gate dropped both. With the opt-in
+   `primary-d980-keepalive-model=on` (patch `0090`, on top of native burst)
+   those front writes already arm frames 4 and 5. Patch `0094` completes an
+   accepted native-burst frame across a later engine stop; patch `0095`
+   records a bounded 300 ms cleanup window after a native-burst engine stop
+   clears unit `0x4000` and lets the D980 arm/source_ready/receive path treat
+   it as active inside that window. With `0095` the synthetic baseline reaches
+   five frames without keepalive (`SEQ=8`, `SUB=0xD`, `TG=5`); real SNOR +
+   synthetic record 0x10 reaches 4–5 frames without keepalive, the full real
+   SNOR effective-field image reaches 5 frames without keepalive, and
+   keepalive still reaches 5 frames. Ruled out as the original cause:
+   `PostReleaseBurst` (writing 10 to `0x1A07` still gives 3 active-sequence
+   frames), the C5E handshake flag (injecting `0x4190301` after frame 3 gives
+   no fourth frame), SD card presence, and the timer ring `0xA04786C60` (the
+   image has no CPU-side reader of it). Still open: this is not an open-ended
+   burst — the firmware itself still ends each sequence after three frames
+   (`SEQ=8`, `SUB=0xD`, `TG=5`) rather than running a held-shutter burst on
+   the 71/89 ms plan grid, and frames 4–5 are post-stop cleanup front writes
+   rather than a restarted `engine150c` (observed `active` 0 or 6, never
+   `0x7f1f`). Resource 0x44's other words live in SNOR bank 0x13 factory data,
+   which the synthetic SNOR fills with the VR/IBIS-unit firmware container
+   `vr2270_010000.bi` (`NikonBVR` records); the loader only copies raw bytes
+   and has no decoder, so the synthetic image cannot recover the timing table
    from that file. Patch 0086's `+0x3C` value is declared, not recovered
    sensor timing. `primary-d980-burst-model` remains a QEMU-paced diagnostic.
+
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
    write-back currently require injecting the still job events `0x4110004`,
@@ -793,10 +802,18 @@ the unreliable idle-breakpoint race.
   completed frame 4 in only two of four runs). After the first native frame,
   an armed input is no longer cancelled by the later engine stop; reset still
   cancels, and the synthetic baseline whose front 2->3 arrives after engine
-  stop still stays at 3 frames. With `0094`, real SNOR + synthetic record
-  0x10 reaches 4 frames 3/3 with keepalive off, the full real SNOR image with
-  the three effective field edits reaches 4 frames with keepalive off, and
-  keepalive still reaches 4–5 frames.
+  stop still stays at 3 frames.
+- Patch `0095` keeps the native-burst cleanup window open across engine stop.
+  Timing logs show the synthetic image stops unit 0x4000 at about 38.68 s
+  while firmware cleanup writes two channel-0 front 2->3 pairs at about
+  38.86 s and 38.90 s (176–217 ms later); the old active gate dropped both.
+  After a native-burst engine stop clears 0x4000, `0095` records a bounded
+  300 ms cleanup window and lets the D980 arm/source_ready/receive path treat
+  it as active in that window. With `0095` the synthetic baseline reaches
+  5 frames with keepalive off (`SEQ=8`, `SUB=0xD`, `TG=5`); real SNOR +
+  synthetic record 0x10 reaches 4–5 frames with keepalive off, the full
+  real SNOR effective-field image reaches 5 frames with keepalive off, and
+  keepalive still reaches 5 frames.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -837,6 +854,7 @@ the unreliable idle-breakpoint race.
 | 0092 | Z5II: support scaled rotated GFX op2 layer commits |
 | 0093 | Z5II: keep the channel0 frame boundary alive while slot 9 waits for C58 |
 | 0094 | Z5II: complete an accepted native-burst D980 frame across engine stop |
+| 0095 | Z5II: keep the native-burst cleanup window open across engine stop |
 
 ## Acknowledgements
 

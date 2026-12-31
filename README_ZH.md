@@ -12,13 +12,13 @@ Z5II 的 RTOS 跑在三个 Cortex-A53 核上，Linux 跑在第四个核上，真
 本仓库不包含任何相机固件或来自相机的数据。
 
 ```
-patches/     94 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
+patches/     95 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
 z5ii-tools/  本 README 用到的脚本，随补丁一同加入
 SHA256SUMS   机器点亮所依据的固件文件的哈希
 COPYING      GNU General Public License version 2
 ```
 
-补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0094 是 Z5II 的
+补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0095 是 Z5II 的
 点亮、显示、交接、实时取景状态、工具、SNOR 回写、实时取景/保存、真实 MCU 按键、RTOS CPU3 交接、
 关机、SD 握手、回放 YUV 绘制、静帧捕获 front 请求、CH+ 诊断节拍、SD 插槽 1 存储、
 板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录、
@@ -101,8 +101,9 @@ I2C 眼传感器与 0x8A 触摸复位、D980 keepalive 等补丁。
 
 待办事项，按优先级排列：
 
-1. **固件原生 CH+ 连拍** —— 原生三帧、加 keepalive 模型可到五帧，但还不是无上限连拍：
-   开启 `primary-d980-native-burst-model=on`（补丁 `0083`）、
+1. **固件原生 CH+ 连拍** —— 活动序列仍在三帧后收尾，但补丁 `0094`/`0095` 让收尾
+   front 写入完成第 4–5 帧，因此合成基线不开 keepalive 也能到五帧（keepalive 仍可用）；
+   但还不是无上限的按住快门连拍：开启 `primary-d980-native-burst-model=on`（补丁 `0083`）、
    `event1508-front-slot-model=on`（补丁 `0084`）并使用 `snor_user_record.py`（补丁 `0087`）
    生成的 SNOR_USER 镜像后，固件自己的 CAPSEQ 和 CAPTG 状态机会跑出前三枪，D980 写入器
    随之跟进。探针 `z5ii-tools/chplus_probes/capmap125.py`（补丁 `0088`）在这条路径上
@@ -116,22 +117,29 @@ I2C 眼传感器与 0x8A 触摸复位、D980 keepalive 等补丁。
    回到待机。**为什么停在三帧（补丁 `0090`）**：第三帧之后固件结束它自己的序列——CAPTG
    回调发出 `0x4190102`，`sub_4DCF1D8` 把它转成发给 CAPSEQ 的 `0x2000`，CAPSEQ 走
    `12→13`，engine150c 被停掉（`active` 从 `0x7f1f` 变 0；部分运行改走 `sub_4DD48C0(5)`
-   发 `0x80000000` 的 abort 收尾，帧数同样是 3）。约 5.6 s 之后（CAPSEQ state 8 之后）
-   固件又写了两组通道 0 的 front 2→3，但此时 `engine150c` 已经停下（`primary=0`），
-   而 `primary-d980-native-burst-model` 只在 `engine150c_active & 0x4000` 时武装，
-   于是把这些写入丢掉了。已排除的原因：`PostReleaseBurst`（把 `0x1A07` 改成 10 仍是
-   3 帧）、C5E 握手标志（第 3 帧后注射 `0x4190301` 也没有第 4 帧）、SD 卡是否插入，
-   以及定时器环 `0xA04786C60`（镜像里没有 CPU 侧读取它的地方）。开启新的可选属性
-   `primary-d980-keepalive-model=on`（补丁 `0090`，叠加在 native burst 模型上）后，
-   一旦 `primary_d980_frames > 0` 就放宽 `engine150c_active` 这个门控，于是同样的固件
-   front 2→3 写入会武装并完成第 4、第 5 帧：`capmap150.py` 跑到 `RESULT frames 5`，
-   且没有固件异常。仍未解决：这只是模型侧的接续——固件自己仍然在每轮三帧后收尾
-   （`SEQ=8`、`SUB=0xD`、`TG=5`），而不是按 71/89 ms 计划间隔做按住快门的连拍，第 4–5 帧
-   也不是由重新启动的 `engine150c` 驱动的（观测到 `active` 为 0 或 6，不再是 `0x7f1f`）；
-   资源 0x44 的其余字位于 SNOR bank 0x13 的出厂数据区；合成 SNOR 用 VR/IBIS 单元固件容器
+   发 `0x80000000` 的 abort 收尾，帧数同样是 3）。约 5.6 s 之后（CAPSEQ state 8 之后）固件又写了两组通道 0 的 front 2→3；
+   合成镜像上的时间戳日志显示引擎停路径在约 38.68 s 清掉 unit `0x4000`，
+   而这两组写入在约 38.86 s 与 38.90 s 到达（晚 176–217 ms），旧的
+   `engine150c_active & 0x4000` 门控把它们都丢掉。开启可选的
+   `primary-d980-keepalive-model=on`（补丁 `0090`，叠加在 native burst 模型上）
+   后，上述 front 写入会武装并完成第 4、第 5 帧。补丁 `0094` 在引擎随后停止时
+   完成已被接受的 native-burst 帧；补丁 `0095` 在 native-burst 引擎停清掉 unit
+   `0x4000` 后记录一个 300 ms 有界 cleanup 窗口，并让 D980 的
+   arm/source_ready/receive 在该窗口内把引擎视为 active。开启 `0095` 后，合成
+   基线无 keepalive 达到 5 帧（`SEQ=8`、`SUB=0xD`、`TG=5`）；真实 SNOR + 合成
+   record 0x10 无 keepalive 达到 4–5 帧，完整真实 SNOR（生效字段修改）无
+   keepalive 达到 5 帧，keepalive 仍达到 5 帧。已排除的原始原因：
+   `PostReleaseBurst`（把 `0x1A07` 改成 10 仍是 3 帧）、C5E 握手标志（第 3 帧后
+   注射 `0x4190301` 也没有第 4 帧）、SD 卡是否插入，以及定时器环
+   `0xA04786C60`（镜像里没有 CPU 侧读取它的地方）。仍未解决：这不是无上限连拍——
+   固件自己仍然在每轮三帧后收尾（`SEQ=8`、`SUB=0xD`、`TG=5`），而不是按
+   71/89 ms 计划间隔做按住快门的连拍，第 4–5 帧来自收尾 front 写入而非重新启动的
+   `engine150c`（观测到 `active` 为 0 或 6，不再是 `0x7f1f`）；资源 0x44 的其余字
+   位于 SNOR bank 0x13 的出厂数据区；合成 SNOR 用 VR/IBIS 单元固件容器
    `vr2270_010000.bi`（`NikonBVR` 记录）填充该区，而加载器只做原始拷贝、没有解码器，
-   因此无法从该文件恢复真实时序表。补丁 0086 的 `+0x3C` 值是声明的，不是恢复出的传感器时序。
-   `primary-d980-burst-model` 仍然只是一个 QEMU 节拍的诊断模型。
+   因此合成镜像无法从该文件恢复真实时序表。补丁 0086 的 `+0x3C` 值是声明的，不是
+   恢复出的传感器时序。`primary-d980-burst-model` 仍然只是一个 QEMU 节拍的诊断模型。
+
 2. **自然的单张静帧释放** —— 仅靠按键的释放能到达第一个 D980 帧，然后停在
    `0x205F4 == 0x10000`；JPEG 生成和 SD 回写目前需要通过 GDB 注射静帧作业事件
    `0x4110004`、`0x4110008` 和 `0x40D000D`。
@@ -603,10 +611,15 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
   期间接受 front 2->3，会 arm 一个 33 ms 输入，但旧 `primary_d980_single_tick`
   在引擎 150c 先于 tick 停止时会把它取消，导致第 4 帧成为 33 ms 竞态（真实
   SNOR + 合成 record 0x10 四次运行只有两次完成第 4 帧）。补丁 `0094` 在首个
-  native 帧之后不再因随后引擎停止取消已 arm 输入（reset 仍取消）；合成基线
-  中 front 2->3 在引擎停止后才到的路径仍保持 3 帧。开启 `0094` 后：真实
-  SNOR + 合成 record 0x10 无 keepalive 3/3 次达到 4 帧；完整真实 SNOR（含
-  生效三字段修改）无 keepalive 达到 4 帧；keepalive 仍达到 4–5 帧。
+  native 帧之后不再因随后引擎停止取消已 arm 输入（reset 仍取消）。
+- 补丁 `0095` 在引擎停止后保持 native-burst cleanup 窗口：时间戳日志显示合成
+  镜像约 38.68 s 停掉 unit 0x4000，而固件收尾在约 38.86 s 与 38.90 s 才写两组
+  通道 0 front 2->3（晚 176–217 ms），旧 active 门控把它们都丢掉。补丁 `0095`
+  在 native-burst 引擎停清掉 0x4000 后记录 300 ms 有界 cleanup 窗口，并让 D980
+  的 arm/source_ready/receive 在该窗口内视为 active。开启 `0095` 后合成基线无
+  keepalive 达到 5 帧（`SEQ=8`、`SUB=0xD`、`TG=5`）；真实 SNOR + 合成 record
+  0x10 无 keepalive 达到 4–5 帧；完整真实 SNOR（生效字段修改）无 keepalive
+  达到 5 帧；keepalive 仍达到 5 帧。
 - 提交信息里带着每个建模行为背后的固件地址。任何硬件可能提出异议的断言在源码里都标有
   `DECLARED`。
 
@@ -646,6 +659,7 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 | 0092 | Z5II：支持缩放旋转的 GFX op 2 层提交 |
 | 0093 | Z5II：槽 9 等待 C58 时保持 channel0 帧边界 |
 | 0094 | Z5II：在引擎停止时完成已接受的 native-burst D980 帧 |
+| 0095 | Z5II：在引擎停止后保持 native-burst cleanup 窗口 |
 
 ## 致谢
 

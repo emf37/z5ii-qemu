@@ -1,0 +1,143 @@
+From e0b55c0a6003a653bbfb5f7f6d81d31742daa29f Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150651+emf37@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 07:44:35 +0800
+Subject: [PATCH] Z5II: keep the native-burst cleanup window open across engine
+ stop
+
+CAPSEQ state 8 cleanup writes two channel-0 front 2->3 pairs 176-217 ms
+after the engine-stop path clears unit 0x4000 on the synthetic image;
+because the engine-active gate closed immediately, the native-burst model
+dropped both pairs and the synthetic baseline stayed at three frames
+without keepalive.  Timing logs place the stop clear at about 38.68 s and
+the two cleanup front writes at 38.86 s and 38.90 s; real SNOR-region
+timing can flip that order.
+
+Record a bounded 300 ms cleanup window when a native-burst engine stop
+clears 0x4000 after at least one frame, and let the D980 arm/source_ready/
+receive path treat 0x4000 as active inside that window.  Reset still
+cancels, and the window is only opened after an engine stop in
+native-burst mode.
+
+Verified on the build host after rebuilding:
+- synthetic baseline keepalive off: 5 frames OK (SEQ=8 SUB=0x0D);
+- real SNOR + synthetic record 0x10 keepalive off: 4 and 5 frames OK;
+- full real SNOR effective-field image keepalive off: 5 frames OK;
+- synthetic keepalive on: 5 frames; capmap151 standard: 5 frames.
+---
+ hw/arm/nikon-z63-z9lab.c | 28 ++++++++++++++++++++++++++--
+ hw/arm/nikon-z9-d980.h   | 18 ++++++++++++++----
+ 2 files changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index 91b380b..e06feaa 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -730,6 +730,7 @@ struct NikonZ9State {
+     bool primary_d980_burst_model;
+     bool primary_d980_native_burst_model;
+     bool primary_d980_keepalive_model;
++    int64_t primary_d980_native_grace_until_ns;
+     uint64_t primary_d980_native_rearms;
+     QEMUTimer *primary_d980_single_timer;
+     QEMUTimer *primary_d980_burst_timer;
+@@ -11825,7 +11826,19 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
+                 s->primary_capture_command_events++;
+             }
+             s->primary_capture_direct_stops += capture_command;
+-            s->engine150c_active &= ~value;
++            {
++                uint32_t before = s->engine150c_active;
++                s->engine150c_active &= ~value;
++                /* The capture sequence may stop unit 0x4000 on one CPU
++                 * before its cleanup front 2->3 writes on another; keep
++                 * the native-burst input window open briefly so those
++                 * firmware-issued triggers are not dropped. */
++                if ((before & value & 0x4000) && !s->primary_reset_stage &&
++                    s->primary_d980_native_burst_model && s->primary_d980_frames > 0) {
++                    s->primary_d980_native_grace_until_ns =
++                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 300000000;
++                }
++            }
+             s->engine150c_direct_stop_done |= value;
+             s->engine150c_direct_stop_pending |= primary_direct_map(value, 0, false);
+             s->engine150c_direct_stop_pending1 |= primary_direct_map(value, 1, false);
+@@ -11881,7 +11894,18 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
+         }
+         s->engine150c_stop_requested &= ~engines;
+         s->engine150c_idle_stop_requested &= ~engines;
+-        s->engine150c_active &= ~engines;
++        {
++            uint32_t before = s->engine150c_active;
++            s->engine150c_active &= ~engines;
++            /* Keep the native-burst cleanup window open across the
++             * engine-stop write; observed cleanup front writes arrive
++             * 176-217 ms later on the synthetic image. */
++            if ((before & engines & 0x4000) && !s->primary_reset_stage &&
++                s->primary_d980_native_burst_model && s->primary_d980_frames > 0) {
++                s->primary_d980_native_grace_until_ns =
++                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 300000000;
++            }
++        }
+         s->engine150c_stop_done |= engines;
+         s->engine150c_stop_pending |= engine150c_stop_causes(engines);
+         s->engine150c_stop_events++;
+diff --git a/hw/arm/nikon-z9-d980.h b/hw/arm/nikon-z9-d980.h
+index 551e07d..c61d8b1 100644
+--- a/hw/arm/nikon-z9-d980.h
++++ b/hw/arm/nikon-z9-d980.h
+@@ -94,6 +94,16 @@ static uint8_t *primary_d980_pack14(const NikonRawPixels *p,
+ 
+ static void primary_d980_burst_schedule_next(NikonZ9State *s);
+ 
++static bool primary_d980_native_engine_active(NikonZ9State *s)
++{
++    if (s->engine150c_active & 0x4000) {
++        return true;
++    }
++    return s->primary_d980_native_burst_model && s->primary_d980_frames > 0 &&
++           s->primary_d980_native_grace_until_ns &&
++           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->primary_d980_native_grace_until_ns;
++}
++
+ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
+ {
+     if (video_raw_descriptor(s)) {
+@@ -109,7 +119,7 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
+     }
+     bool keepalive = s->primary_d980_keepalive_model && s->primary_d980_native_burst_model && s->primary_d980_frames > 0;
+     if (!s->primary_d980_stream_model || (!single_input && !s->event_timing_active) ||
+-        s->primary_reset_stage || (!keepalive && !(s->engine150c_active & 0x4000)) ||
++        s->primary_reset_stage || (!keepalive && !primary_d980_native_engine_active(s)) ||
+         (s->engine_150c_init[0x18 / 4] & 0x4000) ||
+         (s->primary_d980_pending && !s->primary_d980_burst_model)) {
+         return false;
+@@ -225,7 +235,7 @@ static void primary_d980_single_tick(void *opaque)
+      * cancelling it, or the next frame becomes a tick-vs-stop race. */
+     bool accepted_native = s->primary_d980_native_burst_model && s->primary_d980_frames > 0;
+     if (s->primary_reset_stage ||
+-        (!keepalive && !accepted_native && !(s->engine150c_active & 0x4000)) ||
++        (!keepalive && !accepted_native && !primary_d980_native_engine_active(s)) ||
+         (s->event_timing_active && !s->primary_d980_live_single_model) ||
+         ++s->primary_d980_single_attempts > 64) {
+         primary_d980_single_cancel(s);
+@@ -244,7 +254,7 @@ static void primary_d980_single_tick(void *opaque)
+         (s->z63_still && s->primary_d980_source_bit0_model &&
+          (s->event_control_1508[3] & 1)) ||
+         (s->primary_d980_burst_model && (s->engine150c_active & 0x4000)) ||
+-        (s->primary_d980_native_burst_model && (s->engine150c_active & 0x4000)) ||
++        (s->primary_d980_native_burst_model && primary_d980_native_engine_active(s)) ||
+         (keepalive && s->primary_d980_single_armed);
+     if (source_ready &&
+         primary_d980_receive(s, true)) {
+@@ -364,7 +374,7 @@ static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,
+         s->primary_reset_stage || (s->event_timing_active && !s->primary_d980_live_single_model)) {
+         return;
+     }
+-    if (!(s->engine150c_active & 0x4000) &&
++    if (!primary_d980_native_engine_active(s) &&
+         !(s->primary_d980_keepalive_model && s->primary_d980_native_burst_model && s->primary_d980_frames > 0)) {
+         if (s->primary_d980_prepared_start_model && s->primary_reset_count &&
+             !s->primary_d980_prepared && !s->primary_d980_single_armed) {
+-- 
+2.53.0
+
