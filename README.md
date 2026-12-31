@@ -16,14 +16,14 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     93 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     94 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0093 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0094 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
@@ -785,6 +785,18 @@ the unreliable idle-breakpoint race.
   bank12 + real resource 0x44 image 5/5 runs reach 5 frames; full real SNOR
   + synthetic record 0x10 2/2 reach 4 frames; synthetic `capmap151` and
   synthetic + real-resource regressions still reach 5 frames with no nudge.
+- Patch `0094` completes an accepted native-burst D980 input across an engine
+  stop. With `primary-d980-native-burst-model` and keepalive off, a front
+  mode 2->3 accepted while unit 0x4000 is active arms the 33 ms input, but
+  `primary_d980_single_tick` used to cancel it if engine 150c stopped before
+  the tick, making frame 4 a 33 ms race (real SNOR + synthetic record 0x10
+  completed frame 4 in only two of four runs). After the first native frame,
+  an armed input is no longer cancelled by the later engine stop; reset still
+  cancels, and the synthetic baseline whose front 2->3 arrives after engine
+  stop still stays at 3 frames. With `0094`, real SNOR + synthetic record
+  0x10 reaches 4 frames 3/3 with keepalive off, the full real SNOR image with
+  the three effective field edits reaches 4 frames with keepalive off, and
+  keepalive still reaches 4–5 frames.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -824,6 +836,7 @@ the unreliable idle-breakpoint race.
 | 0091 | Z5II: hold the event1508 front-slot completion until the CAPTG handshake state |
 | 0092 | Z5II: support scaled rotated GFX op2 layer commits |
 | 0093 | Z5II: keep the channel0 frame boundary alive while slot 9 waits for C58 |
+| 0094 | Z5II: complete an accepted native-burst D980 frame across engine stop |
 
 ## Acknowledgements
 

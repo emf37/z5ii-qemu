@@ -1,0 +1,52 @@
+From ff742fe4e34ef8fdf0735b633e50f05cb5192178 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150651+emf37@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 07:29:35 +0800
+Subject: [PATCH] Z5II: complete an accepted native-burst D980 frame across
+ engine stop
+
+With primary-d980-native-burst-model and keepalive off, a front mode 2->3
+write accepted while unit 0x4000 is active arms the 33 ms single-frame
+input.  If the firmware stops engine 150c before that tick fires,
+primary_d980_single_tick cancels the already-issued input, so the same
+capture can end at three or four frames depending on the 33 ms race
+(real SNOR + synthetic record 0x10 completed frame 4 in only two of four
+runs).
+
+Once at least one native-burst frame has completed, keep an armed input
+across a later engine stop and let source_ready/primary_d980_receive
+complete it.  Reset still cancels as before; a synthetic baseline whose
+front 2->3 arrives after engine stop still does not arm a fourth frame.
+
+Verified on the build host after rebuilding:
+- real SNOR + synthetic record 0x10, keepalive off: 3/3 runs 4 frames;
+- full real SNOR with the three effective field edits, keepalive off:
+  4 frames;
+- synthetic baseline keepalive off: still 3 frames;
+- synthetic baseline keepalive on: 5 frames;
+- full real SNOR with effective field edits keepalive on: 2/2 4 frames.
+---
+ hw/arm/nikon-z9-d980.h | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/nikon-z9-d980.h b/hw/arm/nikon-z9-d980.h
+index d198975..551e07d 100644
+--- a/hw/arm/nikon-z9-d980.h
++++ b/hw/arm/nikon-z9-d980.h
+@@ -219,7 +219,13 @@ static void primary_d980_single_tick(void *opaque)
+     NikonZ9State *s = opaque;
+     if (!s->primary_d980_single_armed) { return; }
+     bool keepalive = s->primary_d980_keepalive_model && s->primary_d980_native_burst_model && s->primary_d980_frames > 0;
+-    if (s->primary_reset_stage || (!keepalive && !(s->engine150c_active & 0x4000)) ||
++    /* A native-burst front 2->3 accepted while unit 0x4000 was active is
++     * already an issued input.  The firmware may stop the engine before
++     * this 33 ms input-pacing tick; finish that accepted frame instead of
++     * cancelling it, or the next frame becomes a tick-vs-stop race. */
++    bool accepted_native = s->primary_d980_native_burst_model && s->primary_d980_frames > 0;
++    if (s->primary_reset_stage ||
++        (!keepalive && !accepted_native && !(s->engine150c_active & 0x4000)) ||
+         (s->event_timing_active && !s->primary_d980_live_single_model) ||
+         ++s->primary_d980_single_attempts > 64) {
+         primary_d980_single_cancel(s);
+-- 
+2.53.0
+

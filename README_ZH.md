@@ -12,13 +12,13 @@ Z5II 的 RTOS 跑在三个 Cortex-A53 核上，Linux 跑在第四个核上，真
 本仓库不包含任何相机固件或来自相机的数据。
 
 ```
-patches/     93 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
+patches/     94 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
 z5ii-tools/  本 README 用到的脚本，随补丁一同加入
 SHA256SUMS   机器点亮所依据的固件文件的哈希
 COPYING      GNU General Public License version 2
 ```
 
-补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0093 是 Z5II 的
+补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0094 是 Z5II 的
 点亮、显示、交接、实时取景状态、工具、SNOR 回写、实时取景/保存、真实 MCU 按键、RTOS CPU3 交接、
 关机、SD 握手、回放 YUV 绘制、静帧捕获 front 请求、CH+ 诊断节拍、SD 插槽 1 存储、
 板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录、
@@ -598,6 +598,15 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
   5000 次上限约束；`Z9_1508_FRONT_SLOT nudge`）。完整真实 bank12 + 真实
   resource 0x44 镜像 5/5 次达到 5 帧；完整真实 SNOR + 合成 record 0x10 2/2 次
   达到 4 帧；合成 `capmap151` 与合成+真实资源回归仍然无需 nudge 达到 5 帧。
+- 补丁 `0094` 在引擎停止后完成一个已被接受的 native-burst D980 输入：在打开
+  `primary-d980-native-burst-model` 且未开 keepalive 时，若 unit 0x4000 active
+  期间接受 front 2->3，会 arm 一个 33 ms 输入，但旧 `primary_d980_single_tick`
+  在引擎 150c 先于 tick 停止时会把它取消，导致第 4 帧成为 33 ms 竞态（真实
+  SNOR + 合成 record 0x10 四次运行只有两次完成第 4 帧）。补丁 `0094` 在首个
+  native 帧之后不再因随后引擎停止取消已 arm 输入（reset 仍取消）；合成基线
+  中 front 2->3 在引擎停止后才到的路径仍保持 3 帧。开启 `0094` 后：真实
+  SNOR + 合成 record 0x10 无 keepalive 3/3 次达到 4 帧；完整真实 SNOR（含
+  生效三字段修改）无 keepalive 达到 4 帧；keepalive 仍达到 4–5 帧。
 - 提交信息里带着每个建模行为背后的固件地址。任何硬件可能提出异议的断言在源码里都标有
   `DECLARED`。
 
@@ -636,6 +645,7 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 | 0091 | Z5II：把 event1508 front 槽完成挂起至 CAPTG 握手状态就绪 |
 | 0092 | Z5II：支持缩放旋转的 GFX op 2 层提交 |
 | 0093 | Z5II：槽 9 等待 C58 时保持 channel0 帧边界 |
+| 0094 | Z5II：在引擎停止时完成已接受的 native-burst D980 帧 |
 
 ## 致谢
 
