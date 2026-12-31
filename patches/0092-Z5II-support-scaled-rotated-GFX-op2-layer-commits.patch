@@ -1,0 +1,64 @@
+From 907a4e8c4610037192d37c75107c162d7eaaeaf4 Mon Sep 17 00:00:00 2001
+From: ExplosiveMosFET <80150651+emf37@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 03:07:12 +0800
+Subject: [PATCH] Z5II: support scaled rotated GFX op2 layer commits
+
+A real factory SNOR dump makes the firmware select a scaled, 90-degree
+rotated FIFO B op 2 layer commit at boot: 480x720 -> 1024x682 with
+vstep=1441, hstep=-1440 and p7=(tw-1)*1440=0x167a60.  The model refused
+it as an unknown step direction and stopped the machine at the first
+op 2 write (0x015540060, word 0xfffffa60).
+
+Generalize the exact unit-step portrait check to any rotated commit with
+vstep>0, hstep<0 and p7 == (tw-1)*(-hstep).  The mapping already used
+for the 960x1280 -> 1280x960 portrait case then applies unchanged:
+fx = y*vstep, fy = p7 + x*hstep, with the existing source clamping.
+
+Verified on the build host: the full real SNOR boots to live view (221
+raw frames) past the previously stopping op 2; synthetic capmap151 still
+reaches 5 D980 frames with SEQ=8 SUB=d TG=5 and no exceptions.
+---
+ hw/arm/nikon-z63-gfx.h | 20 ++++++++++++--------
+ 1 file changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-gfx.h b/hw/arm/nikon-z63-gfx.h
+index 87451ac..1d22a93 100644
+--- a/hw/arm/nikon-z63-gfx.h
++++ b/hw/arm/nikon-z63-gfx.h
+@@ -2430,13 +2430,17 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+     if (c48[0x2a] != c48[0x2b] && c48[0x2b] != 0xffffffffu) {
+         return "two different op 2 alpha planes (0x48 0x2a / 0x2b)";
+     }
+-    /* Unmodified Z5II VR/menu scanout selects a 90-degree transposed
+-     * unit-step layer commit (960x1280 -> 1280x960, vstep=2048, hstep=-2048).
+-     * Handle this exact case without relaxing other orientation/crop checks. */
+-    bool portrait = sw == 960 && sh == 1280 && tw == sh && th == sw &&
+-                    vstep == 2048 && hstep == -2048 && p[7] == (sh - 1) * 2048 &&
+-                    !p[0] && !p[2] && !p[5] && !p[6] && !p[8] && p[10] == 10;
+-    if (!portrait && (vstep >= 0 || hstep <= 0)) {
++    /* A rotated layer commit swaps the source axes into the scanout:
++     * the unit-step Z5II portrait VR/menu case (960x1280 -> 1280x960,
++     * vstep=2048, hstep=-2048) and the scaled factory-data case seen
++     * with a real SNOR (480x720 -> 1024x682, vstep=1441, hstep=-1440).
++     * p7 is the starting Q11 source row for target x=0; the last target
++     * column lands on row 0, so p7 == (tw - 1) * -hstep.  Check the fields
++     * instead of keeping the old single exact tuple. */
++    bool rotated = vstep > 0 && hstep < 0 &&
++                   (uint64_t)p[7] == (uint64_t)(tw - 1) * (uint32_t)(-hstep) &&
++                   !p[0] && !p[2] && !p[5] && !p[6] && !p[8] && p[10] == 10;
++    if (!rotated && (vstep >= 0 || hstep <= 0)) {
+         return "an op 2 step direction this model does not know";
+     }
+     if (!tw || !th || !sw || !sh || (tw & 1) || (tpitch & 1) || tw > tpitch ||
+@@ -2471,7 +2475,7 @@ static const char *z63_gfx_op2_run(Z63Gfx *g)
+             for (k = 0; k < 2; k++) {
+                 int64_t fx = (int64_t)(x + k) * sw * 2048 / tw;
+                 int64_t fy = (int64_t)y * sh * 2048 / th;
+-                if (portrait) {
++                if (rotated) {
+                     fx = (int64_t)y * vstep;
+                     fy = (int64_t)p[7] + (int64_t)(x + k) * hstep;
+                 }
+-- 
+2.53.0
+

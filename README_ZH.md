@@ -12,13 +12,13 @@ Z5II 的 RTOS 跑在三个 Cortex-A53 核上，Linux 跑在第四个核上，真
 本仓库不包含任何相机固件或来自相机的数据。
 
 ```
-patches/     91 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
+patches/     92 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
 z5ii-tools/  本 README 用到的脚本，随补丁一同加入
 SHA256SUMS   机器点亮所依据的固件文件的哈希
 COPYING      GNU General Public License version 2
 ```
 
-补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0091 是 Z5II 的
+补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0092 是 Z5II 的
 点亮、显示、交接、实时取景状态、工具、SNOR 回写、实时取景/保存、真实 MCU 按键、RTOS CPU3 交接、
 关机、SD 握手、回放 YUV 绘制、静帧捕获 front 请求、CH+ 诊断节拍、SD 插槽 1 存储、
 板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录、
@@ -254,7 +254,10 @@ I2C 眼传感器与 0x8A 触摸复位、D980 keepalive 等补丁。
   71000 us，C5A 被置起，SIG `0x400`/`0x2000` 接踵而至（C5B、C5C），在开着 `0083` 和
   `0084` 时运行达到 3 个 D980 帧，**无需任何事件注射**（CAPTG `19→22`、
   CAPSEQ `5→6→7→8→10→11→12→13`，约 10 s 内回到待机）。C59 的定时器（500 us）和
-  滴答都正常。补丁 `0091` 把槽 9 完成与固件握手状态对齐：CAPTG `0x4000` 回调要
+  滴答都正常。真实出厂 SNOR dump（不随仓库提供）的 0x46300000 分区存放明文 `CAPC`
+  时序表而非 VR 单元容器；在合成基础镜像中换入真实 resource 0x44 与 resource 0x1f
+  表后，CH+ 达到 3 帧原生 / 5 帧 keepalive D980 帧（SEQ=8，SUB=d，TG=5）。
+  补丁 `0091` 把槽 9 完成与固件握手状态对齐：CAPTG `0x4000` 回调要
   花费接近一个时序周期才进入状态 19（`0xA03D148B4`）并经 `sub_4DEA5A4` 与
   `sub_4DDD250` 置起 C58（`0xA03D14C58`）；完成若在 C58 之前到来，槽回调的
   `0x4190301` 会在握手状态就绪前运行，链停在两帧（SEQ=5，SUB=0x13）。补丁 `0091`
@@ -582,6 +585,11 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
   这消除了槽 9 完成与固件初始化之间的竞争（约十次运行一次会把 CH+ 停在两帧，
   SEQ=5，SUB=0x13）。在 `z5ii-tools/chplus_probes/` 加入零 poke 重复回归探针
   `capmap151.py`。
+- 补丁 `0092` 泛化 `nikon-z63-gfx.h` 中 FIFO B op 2 的旋转层提交：当 `vstep > 0`、
+  `hstep < 0` 且 `p[7] == (tw - 1) * (-hstep)` 时按旋转映射重采样，而不是因未知
+  步进方向停机。真实出厂 SNOR dump 会让固件在启动时发出这种缩放旋转提交
+  （`480x720 -> 1024x682`、`vstep=1441`、`hstep=-1440`）；原来的单位步进
+  `960x1280 -> 1280x960` 竖屏分支仍然匹配。
 - 提交信息里带着每个建模行为背后的固件地址。任何硬件可能提出异议的断言在源码里都标有
   `DECLARED`。
 
@@ -618,6 +626,7 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 | 0089 | Z5II：拆分 I2C bank 3 0x38 眼传感器并支持 0x8A 触摸复位脚 |
 | 0090 | Z5II：引擎停止后保持原生 D980 连拍武装（可选启用） |
 | 0091 | Z5II：把 event1508 front 槽完成挂起至 CAPTG 握手状态就绪 |
+| 0092 | Z5II：支持缩放旋转的 GFX op 2 层提交 |
 
 ## 致谢
 

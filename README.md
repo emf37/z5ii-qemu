@@ -16,14 +16,14 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     91 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     92 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0091 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0092 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
@@ -350,7 +350,11 @@ Detailed findings and limits:
   then armed for 71000 us, C5A is raised, SIG `0x400`/`0x2000` follow (C5B,
   C5C), and with `0083` and `0084` on the run reaches 3 D980 frames with no
   event injection (CAPTG `19→22`, CAPSEQ `5→6→7→8→10→11→12→13`, back to
-  standby within about 10 s). C59's timer (500 us) and the ticks work. Patch
+  standby within about 10 s). C59's timer (500 us) and the ticks work. With a
+  real factory SNOR dump (not included), the 0x46300000 partition holds plain
+  `CAPC` timing tables instead of the VR-unit container; in a synthetic-base
+  image with real resource 0x44 and resource 0x1f bodies, CH+ reaches 3 native
+  / 5 keepalive D980 frames (SEQ=8, SUB=d, TG=5). Patch
   `0091` aligns the slot-9 completion with the firmware handshake state: the
   CAPTG `0x4000` handler takes nearly a timing period before it enters state
   19 (`0xA03D148B4`) and sets C58 (`0xA03D14C58`) through `sub_4DEA5A4` and
@@ -762,6 +766,13 @@ the unreliable idle-breakpoint race.
   firmware setup race that stopped CH+ at two frames (SEQ=5, SUB=0x13) in
   about one run in ten. Adds the repeated zero-poke regression probe
   `capmap151.py` in `z5ii-tools/chplus_probes/`.
+- Patch `0092` generalizes the rotated FIFO B op 2 layer commit in
+  `nikon-z63-gfx.h`: with `vstep > 0`, `hstep < 0` and
+  `p[7] == (tw - 1) * (-hstep)` it resamples the rotated layer instead of
+  stopping on an unknown step direction. This is the scaled rotated commit
+  (`480x720 -> 1024x682`, `vstep=1441`, `hstep=-1440`) that a real factory
+  SNOR dump makes the firmware issue at boot; the original unit-step
+  `960x1280 -> 1280x960` portrait case still matches.
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
@@ -799,6 +810,7 @@ the unreliable idle-breakpoint race.
 | 0089 | Z5II: split I2C bank 3 0x38 eye sensor and accept 0x8A touch reset |
 | 0090 | Z5II: keep the native D980 burst armed after the engine stops (opt-in) |
 | 0091 | Z5II: hold the event1508 front-slot completion until the CAPTG handshake state |
+| 0092 | Z5II: support scaled rotated GFX op2 layer commits |
 
 ## Acknowledgements
 
