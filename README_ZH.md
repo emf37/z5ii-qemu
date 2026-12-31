@@ -12,17 +12,17 @@ Z5II 的 RTOS 跑在三个 Cortex-A53 核上，Linux 跑在第四个核上，真
 本仓库不包含任何相机固件或来自相机的数据。
 
 ```
-patches/     89 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
+patches/     90 个针对 QEMU v10.2.4 的补丁（git format-patch；用 git am 应用）
 z5ii-tools/  本 README 用到的脚本，随补丁一同加入
 SHA256SUMS   机器点亮所依据的固件文件的哈希
 COPYING      GNU General Public License version 2
 ```
 
-补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0089 是 Z5II 的
+补丁 0001–0061 是来自 Z 6III 项目的共享 `nikon-z63` 机器及其设备模型。补丁 0062–0090 是 Z5II 的
 点亮、显示、交接、实时取景状态、工具、SNOR 回写、实时取景/保存、真实 MCU 按键、RTOS CPU3 交接、
 关机、SD 握手、回放 YUV 绘制、静帧捕获 front 请求、CH+ 诊断节拍、SD 插槽 1 存储、
-板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录与
-D980 keepalive 等补丁。
+板级/UI 与合成 MCU 传输修复、固件原生 CH+ 重新武装、CAPTG C5A 阶段时长、SNOR 设置存储记录、
+I2C 眼传感器与 0x8A 触摸复位、D980 keepalive 等补丁。
 下面的命令在打好补丁的 QEMU 源码树里运行，那里有同一份 `z5ii-tools/` 目录。
 当 `Z5II_FW` 和 `Z5II_UI_QEMU` 指向你的固件目录和 QEMU 可执行文件时，
 这些 Python 脚本也可以直接从本仓库的副本运行。
@@ -56,7 +56,10 @@ D980 keepalive 等补丁。
   `iso`（`0x16`）、`fn`（`0x3b`）、`exp-comp`（`0x15`）、`half`（`0x07`）、
   `af-on`（`0x1b`）和 `play`（`0x44`）。ex2270 的按键任务不轮询 Z 6III 的 FMPI2C1 扩展器：
   它扫描一个 5x6 的低有效 GPIO 矩阵（行 PF2..PF6，列 PF7..PF12），外加直连的低有效 GPIO 按键。
-- **触摸路由。** Z5II 固件在 I2C bank 3（地址 `0x38` 和 `0x48`）上的触摸探测被路由到共享的触摸模型。
+- **触摸路由与 I2C bank 3 传感器。** 背屏触摸控制器位于 I2C bank 0 地址 `0x55`（与 Z 6III 一致），
+  复位/供电同时支持 GPIO port 9 bit 15（`0x8C`）与 Z5II 板级选择脚 bit 13（`0x8A`）。
+  I2C bank 3 上的 `0x48`（环境温度，补丁 `0081`）和 `0x38`（`EyeSensorDeviceS` 取景器眼传感器，
+  补丁 `0089`）由独立的最小替身处理，不再别名到触摸模型。
 - **SNOR_USER 回写。** 通过串行 NOR 控制器发出的擦除和页编程现在会以相同偏移回写到
   `snor-user=` 镜像文件（`snor-user-save=on`，默认）。固件把设置日志和掉电 RAM 转储
   存在 SNOR_USER 里，所以这些写入不会再随 QEMU 退出而消失。和 `nand=` 一样，每次运行
@@ -110,7 +113,7 @@ D980 keepalive 等补丁。
    边沿会把 ready 位 `0xA03D2942C` 清掉，探针调用固件自己的 ready 事件入口
    `sub_4E5FCE4(0x60)` 再把它置回。随后按快门到达 `B184=14`、首帧、46 ms 后的第二个
    front 模式 2→3、CAPTG 状态 19 的握手（C58、C59、C5A、C5B、C5C、C5E）、第三帧，序列
-   回到待机。**为什么停在三帧（补丁 `0089`）**：第三帧之后固件结束它自己的序列——CAPTG
+   回到待机。**为什么停在三帧（补丁 `0090`）**：第三帧之后固件结束它自己的序列——CAPTG
    回调发出 `0x4190102`，`sub_4DCF1D8` 把它转成发给 CAPSEQ 的 `0x2000`，CAPSEQ 走
    `12→13`，engine150c 被停掉（`active` 从 `0x7f1f` 变 0；部分运行改走 `sub_4DD48C0(5)`
    发 `0x80000000` 的 abort 收尾，帧数同样是 3）。约 5.6 s 之后（CAPSEQ state 8 之后）
@@ -119,7 +122,7 @@ D980 keepalive 等补丁。
    于是把这些写入丢掉了。已排除的原因：`PostReleaseBurst`（把 `0x1A07` 改成 10 仍是
    3 帧）、C5E 握手标志（第 3 帧后注射 `0x4190301` 也没有第 4 帧）、SD 卡是否插入，
    以及定时器环 `0xA04786C60`（镜像里没有 CPU 侧读取它的地方）。开启新的可选属性
-   `primary-d980-keepalive-model=on`（补丁 `0089`，叠加在 native burst 模型上）后，
+   `primary-d980-keepalive-model=on`（补丁 `0090`，叠加在 native burst 模型上）后，
    一旦 `primary_d980_frames > 0` 就放宽 `engine150c_active` 这个门控，于是同样的固件
    front 2→3 写入会武装并完成第 4、第 5 帧：`capmap150.py` 跑到 `RESULT frames 5`，
    且没有固件异常。仍未解决：这只是模型侧的接续——固件自己仍然在每轮三帧后收尾
@@ -183,7 +186,7 @@ D980 keepalive 等补丁。
   加载器接受这个镜像（记录 0x10 是设置块存储；`sub_4EA10CC` 还要求记录 0x57 也
   有效，否则整条设置记录都被拒绝）。这些都是诊断用输入，不是恢复出的校准或单机数据。
 - **CH+ 连拍释放定时器的消费者仍是诊断模型，不是固件原生的链路。**
-  固件原生的 CH+ 路径自己已能跑到三帧，加上 `0089` 的 keepalive 模型能到五帧（见待办 1），
+  固件原生的 CH+ 路径自己已能跑到三帧，加上 `0090` 的 keepalive 模型能到五帧（见待办 1），
   但那里的第 4–5 帧来自第 3 帧后约 5.6 s 的固件收尾 front 写入，而不是这个定时器。下面这条释放
   定时器节拍仍然是 QEMU 侧的。在测试的 CH+ 路径上，固件让
   `engine150c` 保持在掩码 `0x7f1f`，并在 `0xA03D20610` 写入释放计划（CH+ 12 位 71 ms，
@@ -213,7 +216,7 @@ D980 keepalive 等补丁。
   （任何注射之前 2 个），模型关闭时 1 个。把一次触发当作对上一槽位的确认是一个模型假设，
   因为这个镜像从不对 group1 的 bit 26 做 W1C。产生这些数字的探针在
   `z5ii-tools/chplus_probes/`，是构建主机上实际运行的那份。
-- **引擎停止之后的 CH+ 第 4、5 帧（补丁 `0089`）。** 停在 3 帧是固件结束自己的序列，
+- **引擎停止之后的 CH+ 第 4、5 帧（补丁 `0090`）。** 停在 3 帧是固件结束自己的序列，
   不是 D980 模型里的帧数上限。开启可选的 `primary-d980-keepalive-model=on`（需要
   `primary-d980-single-frame-model`，并与 `primary-d980-native-burst-model=on` 一起用）后，
   只要 `primary_d980_frames > 0`，`primary_d980_receive`、`primary_d980_single_tick` 和
@@ -555,7 +558,11 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 - 补丁 `0086` 给 `snor_user_param_fix.py` 增加第四项声明式解锁：`vr` 资源 0x44 的
   `+0x3C`（SNOR `0x98043c`）变为 7100，即 CAPTG 的 C5A 阶段时长。生成的 `snor_user.bin`
   与之前的镜像只差这 4 个字节。
-- 补丁 `0089` 加入上面诊断段所述的可选 `primary-d980-keepalive-model`（默认关闭），
+- 补丁 `0089` 将 I2C bank 3 地址 `0x38`（`EyeSensorDeviceS` 取景器眼传感器）从 `i2c_to_touch[]`
+  拆出为最小的 `DECLARED` 寄存器组替身，使触摸路由严格保留在 bank 0 `0x55`，并在
+  `z63_gpio_write()` 中同时监听 GPIO port 9 bit 15（`0x8C`）和 bit 13（`0x8A`，已在 Z5II 实机
+  确认的板级触摸复位脚）。由 [@ye602a](https://github.com/ye602a) 贡献。
+- 补丁 `0090` 加入上面诊断段所述的可选 `primary-d980-keepalive-model`（默认关闭），
   以及 `z5ii-tools/chplus_probes/` 下的探针 `capmap144.py`（ring 读写监视）、
   `capmap146.py`（第 3 帧后的定时器事件注入）、`capmap149.py` 和 `capmap150.py`。
 - 提交信息里带着每个建模行为背后的固件地址。任何硬件可能提出异议的断言在源码里都标有
@@ -591,7 +598,8 @@ Z5II_FW="$FW" Z5II_LIVEVIEW_SNOR=lv_snor.bin Z5II_LIVEVIEW_NAND=lv_nand.img \
 | 0086 | Z5II 工具：为 CAPTG 的 C5A 标志声明 vr 资源 0x44 的阶段时长 |
 | 0087 | Z5II 工具：SNOR 设置存储记录写入、TPJ p2c 解锁、声明式设置 |
 | 0088 | Z5II 工具：零 poke CH+ 回归探针（capmap125）与 open item 修正 |
-| 0089 | Z5II：引擎停止后保持原生 D980 连拍武装（可选启用） |
+| 0089 | Z5II：拆分 I2C bank 3 0x38 眼传感器并支持 0x8A 触摸复位脚 |
+| 0090 | Z5II：引擎停止后保持原生 D980 连拍武装（可选启用） |
 
 ## 致谢
 

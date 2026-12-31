@@ -1,0 +1,137 @@
+From 5beaa95749c8ba07032d4635e04c5b21fd0b5168 Mon Sep 17 00:00:00 2001
+From: ye602a <48172733+ye602a@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:40:37 +0800
+Subject: [PATCH] Z5II: split I2C bank 3 0x38 eye sensor and accept 0x8A touch
+ reset
+
+Patch 0063 routed I2C bank 3 addresses 0x38 and 0x48 to the shared touch
+model, and patch 0081 split 0x48 off as an ambient-temperature stand-in.
+In Z5II firmware (C 1.20), bank 3 address 0x38 (handle 0x30010,
+40C95344..53C0 reading LE16 from register 0x44 and 40C954BC..54E8
+configuring registers 0x40/0x41/0x43/0x4A/0x53) belongs to
+EyeSensorDeviceS (44C68010), the EVF eye proximity sensor, while the
+rear touch controller itself stays on bank 0 address 0x55 (40CC2AC8..
+40CC3638, handle 1, confirmed on physical Z5II hardware).
+
+Z5II touch init (40CC316C..317C) also selects between GPIO resource
+0x8C (port 9 bit 15) and resource 0x8A (port 9 bit 13) using the
+inverted board-strap bit sampled by 41157DFC..7E80. Real Z5II hardware
+drives 0x8A (port 9 bit 13), after which the touch controller asserts
+INT (0x2D) ~60 ms later and ACKs ready status (0x0080) on bank 0 0x55,
+whereas the default QEMU board strap selects 0x8C (bit 15).
+
+Split I2C bank 3 address 0x38 off s->i2c_to_touch[] into a minimal
+DECLARED 256-byte register-file stand-in so EVF eye-sensor polls do not
+alias the touch model, leave touch routing strictly on bank 0 0x55, and
+watch both port 9 bit 15 (0x8C) and bit 13 (0x8A) in z63_gpio_write().
+---
+ hw/arm/nikon-z63.c | 48 ++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 42 insertions(+), 6 deletions(-)
+
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index b2e520dd4..0cf3fda48 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -794,9 +794,16 @@ typedef struct NikonZ63State {
+     Z63Imu imu;                /* the posture sensor on I2C bank 3 */
+     Z63Touch touch;            /* the touch panel on I2C bank 0 */
+     /* Bank 3, 0x48: minimal 2-register 12-bit ambient temperature stand-in
+-     * so Z5II RTOS thermal reads do not alias the touch controller at 0x38. */
++     * so Z5II RTOS thermal reads do not alias other I2C devices. */
+     bool i2c_temp_selected, i2c_temp_addressed;
+     uint8_t i2c_temp_pointer, i2c_temp_offset, i2c_temp_config[2];
++    /* Bank 3, 0x38: minimal DECLARED register-file stand-in for Z5II
++     * EyeSensorDeviceS (40C95344..53C0 reads LE16 proximity from reg 0x44;
++     * 40C954BC..54E8 writes config regs 0x40/0x41/0x43/0x4A/0x53) so EVF
++     * eye-sensor polls do not alias the touch controller on bank 0 0x55. */
++    bool i2c_eye_selected, i2c_eye_addressed;
++    uint8_t i2c_eye_reg;
++    uint8_t i2c_eye_regs[256];
+     bool i2c_to_touch[Z63_I2C_BANKS]; /* the bank's addressed device */
+     uint32_t emio_e0_words[Z63_EMIO_E0_SIZE / 4];
+     uint32_t emio_e1_words[Z63_EMIO_E1_SIZE / 4];
+@@ -2345,16 +2352,21 @@ static bool z63_bus_start(void *opaque, unsigned bank, uint16_t address,
+ 
+     if (bank == 3) {
+         s->i2c_temp_selected = (address == 0x48);
++        s->i2c_eye_selected = (address == 0x38);
+         if (s->i2c_temp_selected) {
+             s->i2c_to_touch[bank] = false;
+             s->i2c_temp_addressed = receive;
+             s->i2c_temp_offset = 0;
+             return true;
+         }
++        if (s->i2c_eye_selected) {
++            s->i2c_to_touch[bank] = false;
++            s->i2c_eye_addressed = receive;
++            return true;
++        }
+     }
+     s->i2c_to_touch[bank] = (bank == Z63_TOUCH_BANK &&
+-                             address == Z63_TOUCH_ADDRESS) ||
+-                            (bank == 3 && address == 0x38);
++                             address == Z63_TOUCH_ADDRESS);
+     if (s->i2c_to_touch[bank]) {
+         return z63_touch_start(&s->touch, receive);
+     }
+@@ -2377,6 +2389,15 @@ static bool z63_bus_write(void *opaque, unsigned bank, uint8_t byte)
+         s->i2c_temp_config[s->i2c_temp_offset++] = byte;
+         return true;
+     }
++    if (bank == 3 && s->i2c_eye_selected) {
++        if (!s->i2c_eye_addressed) {
++            s->i2c_eye_addressed = true;
++            s->i2c_eye_reg = byte;
++            return true;
++        }
++        s->i2c_eye_regs[s->i2c_eye_reg++] = byte;
++        return true;
++    }
+     return s->i2c_to_touch[bank] ? z63_touch_write(&s->touch, byte)
+                                  : z63_imu_write(&s->imu, bank, byte);
+ }
+@@ -2400,6 +2421,10 @@ static bool z63_bus_read(void *opaque, unsigned bank, uint8_t *byte)
+         s->i2c_temp_offset++;
+         return true;
+     }
++    if (bank == 3 && s->i2c_eye_selected) {
++        *byte = s->i2c_eye_regs[s->i2c_eye_reg++];
++        return true;
++    }
+     return s->i2c_to_touch[bank] ? z63_touch_read(&s->touch, byte)
+                                  : z63_imu_read(&s->imu, bank, byte);
+ }
+@@ -2412,6 +2437,10 @@ static void z63_bus_stop(void *opaque, unsigned bank)
+         s->i2c_temp_selected = false;
+         return;
+     }
++    if (bank == 3 && s->i2c_eye_selected) {
++        s->i2c_eye_selected = false;
++        return;
++    }
+     if (s->i2c_to_touch[bank]) {
+         s->touch.selected = false;
+     } else {
+@@ -2492,9 +2521,16 @@ static void z63_gpio_write(void *opaque, hwaddr addr, uint64_t value,
+         !(value & Z63_POWER_HOLD_BIT)) {
+         z63_power_hold_dropped(s);
+     }
+-    if (addr == Z63_TOUCH_POWER_PORT * 4 &&
+-        (mask & (1u << Z63_TOUCH_POWER_BIT))) {
+-        z63_touch_power(&s->touch, (*config >> Z63_TOUCH_POWER_BIT) & 1);
++    /* Z5II touch init (40CC316C..317C) chooses between resource 0x8C
++     * (GPIO port 9 bit 15) and resource 0x8A (GPIO port 9 bit 13) based
++     * on the inverted board-strap flag sampled by 41157DFC..7E80; real
++     * Z5II hardware drives 0x8A (bit 13) while the default QEMU strap
++     * selects 0x8C (bit 15). Watch both bits on port 9. */
++    if (addr == Z63_TOUCH_POWER_PORT * 4) {
++        const uint32_t touch_bits = (1u << Z63_TOUCH_POWER_BIT) | (1u << 13);
++        if (mask & touch_bits) {
++            z63_touch_power(&s->touch, (*config & touch_bits) != 0);
++        }
+     }
+ }
+ 
+-- 
+2.43.0
+

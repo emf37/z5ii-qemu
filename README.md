@@ -16,19 +16,20 @@ taps from `z5ii-tools/z5ii_qemu_ui.py`.
 The repository contains no firmware and no data from a camera.
 
 ```
-patches/     89 patches for QEMU v10.2.4 (git format-patch; apply with git am)
+patches/     90 patches for QEMU v10.2.4 (git format-patch; apply with git am)
 z5ii-tools/  the scripts this README uses, as the patches add them
 SHA256SUMS   the firmware files the machine was brought up against
 COPYING      GNU General Public License version 2
 ```
 
 Patches 0001-0061 are the shared `nikon-z63` machine and its device models
-from the Z 6III project. Patches 0062-0089 are the Z5II bring-up, display,
+from the Z 6III project. Patches 0062-0090 are the Z5II bring-up, display,
 hand-off, live-view-state, tool, SNOR write-back, live-view/save, real-MCU
 key, RTOS CPU3 handoff, power-off, SD handshake, playback YUV paint,
 still-capture front-request, CH+ diagnostic burst-pacing, SD Slot 1 storage,
 board/UI and synthetic-MCU transport fix, firmware-native CH+ re-arm, CAPTG
-C5A stage-time, SNOR settings-store record and D980 keepalive patches.
+C5A stage-time, SNOR settings-store record, I2C eye-sensor/touch-reset and
+D980 keepalive patches.
 The commands below run from the
 patched QEMU tree, which has the same `z5ii-tools/` directory. The Python
 scripts also run from this repository's copy when `Z5II_FW` and
@@ -75,8 +76,12 @@ scripts also run from this repository's copy when `Z5II_FW` and
   ex2270 key task does not poll the Z 6III FMPI2C1 expanders: it scans a 5x6
   active-low GPIO matrix on PF2..PF6 rows and PF7..PF12 columns plus direct
   active-low GPIO keys.
-- **Touch routing.** The Z5II firmware's touch probes on I2C bank 3
-  (addresses `0x38` and `0x48`) are routed to the shared touch model.
+- **Touch routing and I2C bank 3 sensors.** The rear touch controller lives
+  on I2C bank 0 address `0x55` (matching Z 6III), powered/reset by GPIO
+  port 9 bit 15 (`0x8C`) or bit 13 (`0x8A`, the Z5II board-strap pin). I2C
+  bank 3 addresses `0x48` (ambient temperature, patch `0081`) and `0x38`
+  (`EyeSensorDeviceS` EVF eye proximity sensor, patch `0089`) are handled by
+  separate minimal stand-ins instead of aliasing the touch model.
 - **SNOR_USER write-back.** Erases and page programs issued through the
   serial-NOR controller are now written back to the `snor-user=` image
   file at the same offset (`snor-user-save=on`, the default). The
@@ -152,7 +157,7 @@ Open items, in priority order:
    `sub_4E5FCE4(0x60)`. Pressing the shutter then reaches `B184=14`, the
    first frame, the second front mode 2→3 46 ms later, the CAPTG state 19
    handshake (C58, C59, C5A, C5B, C5C, C5E), the third frame and a return
-   to standby. **Why it stopped at three (patch `0089`):** after frame 3
+   to standby. **Why it stopped at three (patch `0090`):** after frame 3
    the firmware finishes its own sequence — the CAPTG callback posts
    `0x4190102`, `sub_4DCF1D8` turns that into a `0x2000` post to CAPSEQ,
    CAPSEQ runs `12→13` and engine150c is stopped (`active` `0x7f1f`→0;
@@ -166,7 +171,7 @@ Open items, in priority order:
    the C5E handshake flag (injecting `0x4190301` after frame 3 gives no
    fourth frame), SD card presence, and the timer ring `0xA04786C60` (the
    image has no CPU-side reader of it). With the new opt-in
-   `primary-d980-keepalive-model=on` (patch `0089`, on top of the native
+   `primary-d980-keepalive-model=on` (patch `0090`, on top of the native
    burst model) the `engine150c_active` gate is relaxed once
    `primary_d980_frames > 0`, so those same firmware front 2→3 writes arm
    and complete frames 4 and 5: `capmap150.py` reaches `RESULT frames 5`
@@ -254,7 +259,7 @@ Detailed findings and limits:
   calibration or per-unit data.
 - **The CH+ continuous-release timer consumer is still a diagnostic model, not
   a firmware-native chain.** The firmware-native CH+ path runs three frames
-  by itself, and five with the `0089` keepalive model (open item 1), but
+  by itself, and five with the `0090` keepalive model (open item 1), but
   frames 4–5 there come from the firmware's post-sequence front writes about
   5.6 s after frame 3, not from this timer. The release-timer pacing below is
   still QEMU-side. On the tested CH+ path the firmware keeps `engine150c` at mask
@@ -294,7 +299,7 @@ Detailed findings and limits:
   the previous slot's acknowledgement is a model assumption, because the
   image never W1Cs group1 bit 26. The probes that produced these numbers are
   in `z5ii-tools/chplus_probes/` as run on the build host.
-- **CH+ frames 4 and 5 after the engine stop (patch `0089`).** The three-frame
+- **CH+ frames 4 and 5 after the engine stop (patch `0090`).** The three-frame
   stop is the firmware ending its own sequence, not a frame limit in the D980
   model. With the opt-in `primary-d980-keepalive-model=on` (requires
   `primary-d980-single-frame-model`; combine with
@@ -722,7 +727,13 @@ the unreliable idle-breakpoint race.
   unblock: `vr` resource 0x44 `+0x3C` (SNOR `0x98043c`) becomes 7100, the
   CAPTG C5A stage time. The resulting `snor_user.bin` differs from the
   previous one in those 4 bytes.
-- Patch `0089` adds the opt-in `primary-d980-keepalive-model` (default off)
+- Patch `0089` splits I2C bank 3 address `0x38` (`EyeSensorDeviceS`, EVF eye
+  proximity sensor) off `i2c_to_touch[]` into a minimal `DECLARED`
+  register-file stand-in so touch routing stays strictly on bank 0 `0x55`,
+  and watches both GPIO port 9 bit 15 (`0x8C`) and bit 13 (`0x8A`, the
+  Z5II board-strap touch reset pin verified on hardware) in
+  `z63_gpio_write()`. Contributed by [@ye602a](https://github.com/ye602a).
+- Patch `0090` adds the opt-in `primary-d980-keepalive-model` (default off)
   described under diagnostics above, plus probes `capmap144.py` (ring
   read/write watch), `capmap146.py` (timer event injection after frame 3),
   `capmap149.py` and `capmap150.py` in `z5ii-tools/chplus_probes/`.
@@ -760,7 +771,8 @@ the unreliable idle-breakpoint race.
 | 0086 | Z5II tools: declare the vr resource 0x44 stage time for the CAPTG C5A flag |
 | 0087 | Z5II tools: SNOR setting-store record writer, TPJ p2c unblock, declarative settings |
 | 0088 | Z5II tools: zero-poke CH+ regression probe (capmap125) and open item correction |
-| 0089 | Z5II: keep the native D980 burst armed after the engine stops (opt-in) |
+| 0089 | Z5II: split I2C bank 3 0x38 eye sensor and accept 0x8A touch reset |
+| 0090 | Z5II: keep the native D980 burst armed after the engine stops (opt-in) |
 
 ## Acknowledgements
 
