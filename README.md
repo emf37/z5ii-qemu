@@ -180,10 +180,12 @@ Open items, in priority order:
    three frames (`SEQ=8`, `SUB=0xD`, `TG=5`) rather than running a
    held-shutter burst on the 71/89 ms plan grid, and frames 4–5 are not
    driven by a restarted `engine150c` (observed `active` 0 or 6, never
-   `0x7f1f`); resource 0x44's other words are still the opaque stream from
-   `vr2270_010000.bi`. Patch 0086's `+0x3C` value is declared, not
-   recovered sensor timing. `primary-d980-burst-model` remains a
-   QEMU-paced diagnostic.
+   `0x7f1f`); resource 0x44's other words live in SNOR bank 0x13 factory
+   data, which the synthetic SNOR fills with the VR/IBIS-unit firmware
+   container `vr2270_010000.bi` (`NikonBVR` records); the loader only copies
+   raw bytes and has no decoder, so the real timing table is not recoverable
+   from that file. Patch 0086's `+0x3C` value is declared, not recovered
+   sensor timing. `primary-d980-burst-model` remains a QEMU-paced diagnostic.
 2. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
    write-back currently require injecting the still job events `0x4110004`,
@@ -296,9 +298,12 @@ Detailed findings and limits:
   dropped (one arm per input epoch). Patch `0083` makes every channel 0 2→3
   with unit `0x4000` active re-arm the writer: 3 D980 frames on this CH+
   path (2 before any injection), 1 with the model off. Taking a trigger as
-  the previous slot's acknowledgement is a model assumption, because the
-  image never W1Cs group1 bit 26. The probes that produced these numbers are
-  in `z5ii-tools/chplus_probes/` as run on the build host.
+  the previous slot's acknowledgement is internal model bookkeeping: the
+  firmware enables +0x20c as `0xe0240048` (occasionally `0xe0240068`), whose
+  bits are 3, 5/6, 18, 21 and 29–31, so group1 bit 26 is masked from both the
+  IRQ and the +0x210 readback and the image never W1Cs it. The probes that
+  produced these numbers are in `z5ii-tools/chplus_probes/` as run on the
+  build host.
 - **CH+ frames 4 and 5 after the engine stop (patch `0090`).** The three-frame
   stop is the firmware ending its own sequence, not a frame limit in the D980
   model. With the opt-in `primary-d980-keepalive-model=on` (requires
@@ -329,11 +334,18 @@ Detailed findings and limits:
   `sub_4DE8B10()` = `10 × resource(0x44)[+0x3C]` microseconds (with
   `[0xA03D14F58] == 0`; the neighbouring `sub_4DE8A9C` reads `+0x28` into
   the engine150c plan word `0xA03D150CC`). Resource 0x44 (`sub_4DF4394`)
-  is `vr2270_010000.bi + 0x400` (SNOR offset `0x980400`), whose descriptor
-  never gets its loaded flag (the RAM copy at `0xa1bf5fcbc` stays zero), so
-  the firmware reads the SNOR bytes in place — and there the resource is an
-  opaque `f9`-tagged stream, so the timer was armed for `0xba229ae8`
-  microseconds. Patching `+0x28..+0x30` in the image crashed the body MCU at
+  is SNOR bank 0x13 offset `+0x400` (`0x980400`), whose descriptor never
+  gets its loaded flag (the RAM copy at `0xa1bf5fcbc` stays zero and is
+  never written during boot or CH+), so the firmware reads the SNOR bytes
+  in place. The synthetic SNOR places the VR/IBIS-unit firmware container
+  `vr2270_010000.bi` there: 3201 `0x106`-byte records (6-byte header plus
+  `0x100` payload, `NikonBVR` in the first record; stripped payload
+  `0xC8000` already exceeds bank 0x13's `0x9FFFC` body), so the bytes at
+  `+0x400` are a `f9`-tagged firmware stream, not a timing table, and the
+  timer was armed for `0xba229ae8` microseconds. The resource loader family
+  (`0x40d70d90` runtime = `sub_4C26E08`) only copies raw bytes or uses the
+  DMA copy helpers; it has no decompressor. The real field values are
+  factory SNOR data absent from the firmware package. Patching `+0x28..+0x30` in the image crashed the body MCU at
   boot, so patch `0086` only writes `+0x3C = 7100` (71 ms): the timer is
   then armed for 71000 us, C5A is raised, SIG `0x400`/`0x2000` follow (C5B,
   C5C), and with `0083` and `0084` on the run reaches 3 D980 frames with no
