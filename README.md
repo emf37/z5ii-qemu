@@ -162,8 +162,8 @@ Open items, in priority order:
 
 Detailed findings and limits:
 
-- **CH+ active capture stops after three frames (closed as a firmware
-  limitation).** With `primary-d980-native-burst-model=on`,
+- **CH+ active capture stops after three frames (moved out of Open items;
+  known firmware limitation).** With `primary-d980-native-burst-model=on`,
   `event1508-front-slot-model=on` and the SNOR settings, the firmware's own
   CAPSEQ/CAPTG path runs three active D980 frames per release. Why: after the
   third frame the CAPTG state 19 handshake condition (latched C58..C5F flags
@@ -188,6 +188,15 @@ Detailed findings and limits:
   still leaves three active frames and the same engine stop. No verified
   model-side event extends or restarts the active engine sequence;
   `primary-d980-burst-model` remains a QEMU-paced 71/89 ms diagnostic.
+  Follow-up model-side checks: the capture output pipelines do complete
+  their jobs (NV16 pipeline, thumbnail, engine15e2 JPEG), but after a shot
+  only the B958 bit 1 event `0x4110006` arrives; the other four B958
+  completion bits are not emitted in state `B184=16`. Injecting the missing
+  events/callbacks can reach `B958=0x1f` and `event5` (`B184 16→0`), and
+  the firmware later restarts engine150c to `active=6`, but event1508 and
+  sensor timing stay disabled (`timing_active=false`, group3 `0x4000`) and
+  no model-side LV rearm event returns `B184` to idle 8. No QEMU patch was
+  added for this follow-up.
 - **Live-view parameter data is synthetic.** Normal boot now starts the
   firmware's own live-view path without GDB, but record 0x63's parameter
   table is still a minimal declared fill, not recovered calibration. The
