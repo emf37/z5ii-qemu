@@ -138,80 +138,23 @@ scripts also run from this repository's copy when `Z5II_FW` and
 
 Open items, in priority order:
 
-1. **Firmware-native CH+ continuous capture** — the active sequence still
-   ends after three frames, but patches `0094`/`0095` let its cleanup front
-   writes complete frames 4–5, so the synthetic baseline reaches five frames
-   without keepalive (keepalive still works); it is not yet an open-ended
-   held-shutter burst: with
-   `primary-d980-native-burst-model=on` (patch `0083`),
-   `event1508-front-slot-model=on` (patch `0084`) and the SNOR_USER image
-   from `snor_user_record.py` (patch `0087`), the firmware's own CAPSEQ and
-   CAPTG state machines run the first three shots and the D980 writer
-   follows. The probe `z5ii-tools/chplus_probes/capmap125.py` (patch `0088`)
-   runs that path with **no runtime state pokes**: the five release settings
-   come from the SNOR record 0x10, the TPJ `p2c` word from
-   `snor_user_param_fix.py`, and `0xA03D2965C` becomes 0x11 (17) by itself
-   when the firmware's change-flag dispatcher
-   `sub_4E3710C(0x40E93A14, 0x1000)` runs for the `0x4002216` entry (the
-   probe only marks that change-list entry and its storage through GDB; it
-   never writes `2965C`).
-   The dispatch's bit-96 edge clears the ready bit `0xA03D2942C`; the probe
-   re-asserts it by calling the firmware's own ready-event entry
-   `sub_4E5FCE4(0x60)`. Pressing the shutter then reaches `B184=14`, the
-   first frame, the second front mode 2→3 46 ms later, the CAPTG state 19
-   handshake (C58, C59, C5A, C5B, C5C, C5E), the third frame and a return
-   to standby. **Why it stopped at three (patch `0090`):** after frame 3
-   the firmware finishes its own sequence — the CAPTG callback posts
-   `0x4190102`, `sub_4DCF1D8` turns that into a `0x2000` post to CAPSEQ,
-   CAPSEQ runs `12→13` and engine150c is stopped (`active` `0x7f1f`→0;
-   some runs take the abort ending through `sub_4DD48C0(5)` and
-   `0x80000000` instead, with the same three frames). About 5.6 s later (after CAPSEQ state 8) the firmware writes two more
-   channel 0 front 2→3 pairs; on the synthetic image timing logs place the
-   engine-stop path's clear of unit `0x4000` at about 38.68 s and these two
-   pairs at about 38.86 s and 38.90 s (176–217 ms later), so the old
-   `engine150c_active & 0x4000` gate dropped both. With the opt-in
-   `primary-d980-keepalive-model=on` (patch `0090`, on top of native burst)
-   those front writes already arm frames 4 and 5. Patch `0094` completes an
-   accepted native-burst frame across a later engine stop; patch `0095`
-   records a bounded 300 ms cleanup window after a native-burst engine stop
-   clears unit `0x4000` and lets the D980 arm/source_ready/receive path treat
-   it as active inside that window. With `0095` the synthetic baseline reaches
-   five frames without keepalive (`SEQ=8`, `SUB=0xD`, `TG=5`); real SNOR +
-   synthetic record 0x10 reaches 4–5 frames without keepalive, the full real
-   SNOR effective-field image reaches 5 frames without keepalive, and
-   keepalive still reaches 5 frames. Ruled out as the original cause:
-   `PostReleaseBurst` (writing 10 to `0x1A07` still gives 3 active-sequence
-   frames), the C5E handshake flag (injecting `0x4190301` after frame 3 gives
-   no fourth frame), SD card presence, and the timer ring `0xA04786C60` (the
-   image has no CPU-side reader of it). Still open: this is not an open-ended
-   burst — the firmware itself still ends each sequence after three frames
-   (`SEQ=8`, `SUB=0xD`, `TG=5`) rather than running a held-shutter burst on
-   the 71/89 ms plan grid, and frames 4–5 are post-stop cleanup front writes
-   rather than a restarted `engine150c` (observed `active` 0 or 6, never
-   `0x7f1f`). Resource 0x44's other words live in SNOR bank 0x13 factory data,
-   which the synthetic SNOR fills with the VR/IBIS-unit firmware container
-   `vr2270_010000.bi` (`NikonBVR` records); the loader only copies raw bytes
-   and has no decoder, so the synthetic image cannot recover the timing table
-   from that file. Patch 0086's `+0x3C` value is declared, not recovered
-   sensor timing. `primary-d980-burst-model` remains a QEMU-paced diagnostic.
-
-2. **Natural single still release** — a key-only release reaches the first
+1. **Natural single still release** — a key-only release reaches the first
    D980 frame and then stalls at `0x205F4 == 0x10000`; JPEG generation and SD
    write-back currently require injecting the still job events `0x4110004`,
    `0x4110008` and `0x40D000D` through GDB.
-3. **Live View resume after a still capture** — not automatic yet.
-4. **Z5II movie recording and video streaming** — the shared Z 6III video
+2. **Live View resume after a still capture** — not automatic yet.
+3. **Z5II movie recording and video streaming** — the shared Z 6III video
    models still need Z5II adaptation and validation; video output is 0 frames
    with the models disabled.
-5. **USB, real lens protocol and Wi-Fi/Bluetooth** — still incomplete; lens
+4. **USB, real lens protocol and Wi-Fi/Bluetooth** — still incomplete; lens
    communication currently relies on the synthetic `lens=on` replies where
    used.
-6. **Product meaning of setting `0x208C`, feature flags 77/78 and event 40** —
+5. **Product meaning of setting `0x208C`, feature flags 77/78 and event 40** —
    internal mechanism is traced, but the user-facing feature name is unknown.
-7. **Real sensor/calibration data** — live-view uses the synthetic `NZ9RAW1`
+6. **Real sensor/calibration data** — live-view uses the synthetic `NZ9RAW1`
    bars, record 0x63 is a minimal declared table, and SNOR_USER is synthetic
    rather than recovered factory data.
-8. **Dedicated UI/visual regression for recent fixes** — patch `0081` is
+7. **Dedicated UI/visual regression for recent fixes** — patch `0081` is
    compiled and passes the SD regression, but the portrait op-2 scanout and
    I2C/GPIO/APPLV fixes have not had a dedicated menu/screenshot comparison;
    patch `0082` is checked at the synthetic key-frame level, with a full
@@ -219,6 +162,32 @@ Open items, in priority order:
 
 Detailed findings and limits:
 
+- **CH+ active capture stops after three frames (closed as a firmware
+  limitation).** With `primary-d980-native-burst-model=on`,
+  `event1508-front-slot-model=on` and the SNOR settings, the firmware's own
+  CAPSEQ/CAPTG path runs three active D980 frames per release. Why: after the
+  third frame the CAPTG state 19 handshake condition (latched C58..C5F flags
+  in C68..C6F, requiring `(C6C & C68) && (C6A || C24 == 2) && (C6E || DD8 == 0)
+  && (C6F || (DD8 - 1) >= 2) && (C6D || !C94) && (C73 || C28 != 3)`) completes;
+  CAPTG then enters state 20 and emits `0x419010a` (static `0x4DDADCC`).
+  `sub_4DCF1D8` turns that into CAPSEQ bit `0x10`, CAPSEQ runs state 6→7 and
+  calls `sub_4DE2AA0`; its end-event chain (`0x419010b`/CAPTG `0x10000`,
+  `0x419010c`/CAPTG `0x400000`, `0x4190102`/CAPSEQ `0x2000`) reaches CAPSEQ
+  state 12→13 and stops engine150c. Some runs take the abort ending
+  (`sub_4DD48C0(5)` → `0x80000000`) with the same three frames. The CAPSEQ
+  state 8 wait (~5.6 s) and the two later channel 0 front 2→3 writes are
+  cleanup after this decision; patches `0094`/`0095` let those cleanup writes
+  complete frames 4–5 without keepalive (synthetic baseline 5 frames, real
+  SNOR + synthetic record 0x10 4–5, full real effective-field image 5;
+  keepalive 5), but they do not restart engine150c (`active` 0 or 6, never
+  `0x7f1f`). The release-timer model was checked and cannot naturally extend
+  the active sequence: event `0x40D000C` state 2 (release interval consumer
+  `sub_4E3129C` → `sub_4E4F7FC`) only enqueues a timestamp into timer ring
+  `0xA04786C60` via `sub_4EF72A8`; no ARM code reads that ring, and injecting
+  `0x40D000C` state 2 while frame 1 is active (or re-posting CAPSEQ bit 8)
+  still leaves three active frames and the same engine stop. No verified
+  model-side event extends or restarts the active engine sequence;
+  `primary-d980-burst-model` remains a QEMU-paced 71/89 ms diagnostic.
 - **Live-view parameter data is synthetic.** Normal boot now starts the
   firmware's own live-view path without GDB, but record 0x63's parameter
   table is still a minimal declared fill, not recovered calibration. The
@@ -269,10 +238,11 @@ Detailed findings and limits:
   record 0x57 is valid as well). These are diagnostic inputs, not recovered
   calibration or per-unit data.
 - **The CH+ continuous-release timer consumer is still a diagnostic model, not
-  a firmware-native chain.** The firmware-native CH+ path runs three frames
-  by itself, and five with the `0090` keepalive model (open item 1), but
-  frames 4–5 there come from the firmware's post-sequence front writes about
-  5.6 s after frame 3, not from this timer. The release-timer pacing below is
+  a firmware-native chain.** The firmware-native CH+ path runs three active frames
+  by itself; patches `0094`/`0095` let its post-sequence cleanup front writes
+  complete frames 4–5 without keepalive (five frames on the synthetic
+  baseline; `0090` keepalive still reaches five), but those come from the
+  front writes about 5.6 s after frame 3, not from this timer. The release-timer pacing below is
   still QEMU-side. On the tested CH+ path the firmware keeps `engine150c` at mask
   `0x7f1f` and writes the release plan at `0xA03D20610` (CH+ 12-bit 71 ms,
   14-bit 89 ms). Release event `0x40D000C` state 2 reaches `sub_4EF72A8`
@@ -284,17 +254,19 @@ Detailed findings and limits:
   the firmware's own release timer consumer does not yet emit the next D980
   request: the release evaluator stalls with `0xA03D205F4 == 0x10000`,
   release state and flags at `0xA03D29640/2964C/29694/29698` and status bits
-  0/67 remain blocked. The timer Ring `0xA04786C60` is not the missing
-  consumer: it is plain DRAM with no MMIO/IRQ behind it, and the image
-  never reads it back after init (dynamic watch over boot, key press and the
-  three frames: 2621 accesses, all stores — the init in `sub_4F296B4` and the
-  `sub_4F2ADE0` counters at `0xA04786C80/C84`; static scan: only the wrapper
-  functions `sub_4F297B0/4F29710/4F29614/4F29760` reference it, three of
-  which have no callers). Injecting the release-timer event `0x40D000C`
-  state 2 (`sub_4E3129C` with a fresh timestamp) after the third frame does
-  not produce a fourth frame either (`capmap146`: `RESULT frames 3`). This
-  remains a QEMU-side diagnostic pacing model, not a firmware-native release
-  chain.
+  0/67 remain blocked. The release timer is submitted to Ring
+  `0xA04786C60` via `sub_4F297B0`, but that ring has no CPU-side consumer:
+  it is plain DRAM with no MMIO/IRQ behind it, and the image never reads it
+  back after init (dynamic watch over boot, key press and the three frames:
+  2621 accesses, all stores — the init in `sub_4F296B4` and the `sub_4F2ADE0`
+  counters at `0xA04786C80/C84`; static scan: only the wrapper functions
+  `sub_4F297B0/4F29710/4F29614/4F29760` reference it, three of which have no
+  callers). Injecting the release-timer event `0x40D000C` state 2
+  (`sub_4E3129C` with a fresh timestamp) after the third frame does not
+  produce a fourth frame (`capmap146`: `RESULT frames 3`); injecting it while
+  frame 1 is still active also leaves three active frames and the same engine
+  stop. This remains a QEMU-side diagnostic pacing model, not a
+  firmware-native release chain.
 - **Firmware-native CH+ second frame (patch `0083`).** Traced with hardware
   watchpoints on the CAPSEQ state (`0xA03D158EC`; sub-states 10–19 land at
   `0xA03D158F0`) and the CAPTG state (`0xA03D148B4`): the first shot runs
@@ -362,8 +334,9 @@ Detailed findings and limits:
   standby within about 10 s). C59's timer (500 us) and the ticks work. With a
   real factory SNOR dump (not included), the 0x46300000 partition holds plain
   `CAPC` timing tables instead of the VR-unit container; in a synthetic-base
-  image with real resource 0x44 and resource 0x1f bodies, CH+ reaches 3 native
-  / 5 keepalive D980 frames (SEQ=8, SUB=d, TG=5). Patch
+  image with real resource 0x44 and resource 0x1f bodies, CH+ reaches 3 active
+  native D980 frames plus cleanup frames 4–5 with patches `0094`/`0095`
+  (5 keepalive; SEQ=8, SUB=d, TG=5). Patch
   `0091` aligns the slot-9 completion with the firmware handshake state: the
   CAPTG `0x4000` handler takes nearly a timing period before it enters state
   19 (`0xA03D148B4`) and sets C58 (`0xA03D14C58`) through `sub_4DEA5A4` and
@@ -811,9 +784,11 @@ the unreliable idle-breakpoint race.
   300 ms cleanup window and lets the D980 arm/source_ready/receive path treat
   it as active in that window. With `0095` the synthetic baseline reaches
   5 frames with keepalive off (`SEQ=8`, `SUB=0xD`, `TG=5`); real SNOR +
-  synthetic record 0x10 reaches 4–5 frames with keepalive off, the full
-  real SNOR effective-field image reaches 5 frames with keepalive off, and
-  keepalive still reaches 5 frames.
+  synthetic record 0x10 reaches 4–5 frames with keepalive off, the full real
+  SNOR effective-field image reaches 5 frames with keepalive off, and
+  keepalive still reaches 5 frames. The three effective real record 0x10
+  fields are block 7 `+0x24=1`, block 7 `+0x2C=2` and block 51 `+0x14B0=0`
+  (offsets only; the per-unit SNOR data is not included).
 - Commit messages carry the firmware addresses behind each modelled
   behaviour. Anything asserted that hardware could contradict is marked
   `DECLARED` in the source.
